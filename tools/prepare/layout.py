@@ -73,13 +73,33 @@ def automatic_login_password(password):
     return bytes(byte ^ mask[i % len(mask)] for i, byte in enumerate(terminated))
 
 
+def prompt_password(*, auto_login=False):
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    while True:
+        try:
+            secret = getpass.getpass("New administrator password: ")
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise ValueError("Cancelled") from exc
+        if not secret:
+            print("Password cannot be empty. Try again.", file=sys.stderr)
+            continue
+        if auto_login and "\0" in secret:
+            print("Automatic login password cannot contain NUL characters. Try again.", file=sys.stderr)
+            continue
+        try:
+            repeat = getpass.getpass("Repeat password: ")
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise ValueError("Cancelled") from exc
+        if secret != repeat:
+            print("Passwords did not match. Try again.", file=sys.stderr)
+            continue
+        return secret
+
+
 def account(name, destination, *, auto_login=False):
     if not re.fullmatch("[a-z][a-z0-9_]{0,30}", name) or name in {"root", "daemon", "nobody", "guest"}:
         raise ValueError("Use a new short name starting with a lowercase letter")
-    warnings.simplefilter("error", getpass.GetPassWarning)
-    secret = getpass.getpass("New administrator password: ")
-    if not secret or secret != getpass.getpass("Repeat password: "):
-        raise ValueError("Empty or mismatched passwords")
+    secret = prompt_password(auto_login=auto_login)
     salt = os.urandom(32)
     iterations = 210000
     shadow = {"salt": salt, "iterations": iterations,
@@ -287,11 +307,11 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
                     ignore=shutil.ignore_patterns(".DS_Store"))
     if intel:
         rosetta(work, release, runtime / "Library/Apple/usr")
-    if user:
+    if user and not (work / "account.plist").exists():
         account(user, work / "account.plist", auto_login=auto_login)
     if ssh:
         (work / "enable-ssh").touch()
-    if ssh_key:
+    if ssh_key and not (work / "authorized_keys").exists():
         authorized_keys(ssh_key, work / "authorized_keys")
     image = apfs.system(work, release, parts[2][3] - parts[2][2])
     # Zero the persistent store even on reused media. Publish the primary GPT last.

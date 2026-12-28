@@ -166,4 +166,27 @@ final class PreparationTests: XCTestCase {
         expected[512..<1024] = Data(repeating: 9, count: 512)
         XCTAssertEqual(try Data(contentsOf: image), expected)
     }
+
+    func testRetryWriteKeepsPreparedFilesUntilSucceededOrDeclined() throws {
+        var attempts = 0
+        try Preparation.retryWrite(interactive: true) {
+            attempts += 1
+            if attempts < 3 { throw SetupError("Unmount of disk4 failed") }
+        } shouldRetry: { _ in true }
+        XCTAssertEqual(attempts, 3)
+
+        attempts = 0
+        XCTAssertThrowsError(try Preparation.retryWrite(interactive: true) {
+            attempts += 1
+            throw SetupError("Unmount of disk4 failed")
+        } shouldRetry: { _ in false })
+        XCTAssertEqual(attempts, 1)
+
+        attempts = 0
+        XCTAssertThrowsError(try Preparation.retryWrite(interactive: false) {
+            attempts += 1
+            throw SetupError("Unmount of disk4 failed")
+        } shouldRetry: { _ in XCTFail("non-interactive must not prompt"); return true })
+        XCTAssertEqual(attempts, 1)
+    }
 }

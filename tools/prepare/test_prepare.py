@@ -435,12 +435,15 @@ class Tests(unittest.TestCase):
             for bad in ["root", "../other", "x;echo", ""]:
                 with self.assertRaises(ValueError):
                     layout.account(bad, path)
-            with patch("getpass.getpass", return_value="sample hidden password"):
+            with patch("getpass.getpass", side_effect=["", "first", "second", "sample hidden password", "sample hidden password"]):
                 layout.account("testuser", path)
             self.assertNotIn(b"sample hidden password", path.read_bytes())
             user = plistlib.loads(path.read_bytes())
             self.assertEqual(user["home"], ["/Users/testuser"])
             self.assertIn("SALTED-SHA512-PBKDF2", plistlib.loads(user["ShadowHashData"][0]))
+            with patch("getpass.getpass", side_effect=EOFError):
+                with self.assertRaises(ValueError):
+                    layout.account("testuser", Path(d) / "cancelled")
 
     def test_login_password_format(self):
         encode = layout.automatic_login_password
