@@ -1080,7 +1080,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     uint64_t _sigVal[16];
     int _sigCount;
     PectinV3DTexture *_presentTex;
-    int _presentRank; /* pectin_present_rank() of _presentTex: 2 = exact FB size, 1 = same-aspect >= FB */
+    int _presentRank; /* pectin_present_rank() of _presentTex */
     BOOL _cpuWrotePresent;
     id _userDict;
     struct rv_handlers _committed;
@@ -1492,6 +1492,7 @@ static inline int pectin_is_std_display_mode(NSUInteger w, NSUInteger h) {
  * Only the full-screen display surface may be presented. Window backing stores, glass/backdrop
  * and shadow intermediates and other offscreen IOSurfaces (anything that is not screen-sized)
  * are rejected.
+ *   5:   named QuartzCore framebuffer, including during a mode change
  *   4/3: active logical/canvas/swap display size from AppleCLCD2 when != physical fb (4=BGRA8, 3=other)
  *   3/2: exact physical framebuffer size (3=BGRA8, 2=other like RGBA16F)
  *   1:   standard macOS display mode (scaled swapchain like 1280x720) or same-aspect >= fb HiDPI;
@@ -1505,9 +1506,9 @@ static inline int pectin_is_std_display_mode(NSUInteger w, NSUInteger h) {
  * that WindowServer never swapped on the screen. */
 static int gRvSeenCaFramebuffer = 0;
 static int pectin_surface_kind(PectinV3DTexture *t) {
-    if (!t || !t->_iosurface) return 3;
-    if (t->_rvSurfKind == 1 || t->_rvSurfKind == 2 || t->_rvSurfKind == 4) return t->_rvSurfKind;
-    if (t->_rvSurfKind == 3 && (t->_rvSurfTries > 64 || (++t->_rvSurfTries & 7) != 0)) return 3;
+    if (!t || !t->_iosurface) return PectinUnnamed;
+    if (t->_rvSurfKind == PectinFramebuffer || t->_rvSurfKind == PectinIntermediate || t->_rvSurfKind == PectinOtherSurface) return t->_rvSurfKind;
+    if (t->_rvSurfKind == PectinUnnamed && (t->_rvSurfTries > 64 || (++t->_rvSurfTries & 7) != 0)) return PectinUnnamed;
     t->_rvSurfName[0] = 0;
     id v = (id)IOSurfaceCopyValue(t->_iosurface, (void *)@"IOSurfaceName");
     const char *n = (v && [v isKindOfClass:[NSString class]]) ? [(NSString *)v UTF8String] : NULL;
@@ -1515,33 +1516,14 @@ static int pectin_surface_kind(PectinV3DTexture *t) {
         size_t k = 0;
         for (; n[k] && k < sizeof(t->_rvSurfName) - 1; ++k) t->_rvSurfName[k] = n[k];
         t->_rvSurfName[k] = 0;
-        /* "CA Framebuffer" / "CA Transient Framebuffer": scanout. Known QuartzCore intermediates
-         * (deny list, names from QuartzCore): never scanout. Any other name keeps the size ranking,
-         * so an unexpected swap-chain name can never turn the screen off. */
-        static const char *const kIntermediates[] = {
-            "CA Snapshot", "CA Flipbook Intermediate Clone Frame", "CA Assembly Buffer", "CA Clone Surface",
-            "CA Cloning Terminator Surface", "CA Backdrops", "CA Estimate Surface", "CA PSE Surface",
-            "CA Virtual Surface", "CA Virtual IOSurface", "CA Image Slot", "CA Layer", "CA Test Framebuffer",
-        };
-        int kind = 4;
-        if (strcmp(n, "CA Framebuffer") == 0 || strcmp(n, "CA Transient Framebuffer") == 0) kind = 1;
-        for (size_t i = 0; kind == 4 && i < sizeof(kIntermediates) / sizeof(kIntermediates[0]); ++i)
-            if (strcmp(n, kIntermediates[i]) == 0) kind = 2;
-        /* SkyLight names screen-capture targets with the SL.<decimal>:CaptureSurface format.
-         * Their BGRA8 size rank can exceed that of the actual CA framebuffer. */
-        if (kind == 4 && n[0] == 'S' && n[1] == 'L' && n[2] == '.') {
-            const char *suffix = n + 3;
-            while (*suffix >= '0' && *suffix <= '9') ++suffix;
-            if (suffix != n + 3 && strcmp(suffix, ":CaptureSurface") == 0) kind = 2;
-        }
-        t->_rvSurfKind = kind;
-        if (t->_rvSurfKind == 1) gRvSeenCaFramebuffer = 1;
+        t->_rvSurfKind = pectin_surface_name(n);
+        if (t->_rvSurfKind == PectinFramebuffer) __atomic_store_n(&gRvSeenCaFramebuffer, 1, __ATOMIC_RELAXED);
         if (gIsWindowServer)
             PECTIN_PRESENT_LOG("surface sid=%u %lux%lu pf=%lu name=\"%s\" -> %s", (unsigned)IOSurfaceGetID(t->_iosurface),
                               (unsigned long)t->_width, (unsigned long)t->_height, (unsigned long)t->_pixelFormat,
-                              t->_rvSurfName, t->_rvSurfKind == 1 ? "scanout" : t->_rvSurfKind == 2 ? "intermediate" : "unknown name, size rank kept");
+                              t->_rvSurfName, t->_rvSurfKind == PectinFramebuffer ? "scanout" : t->_rvSurfKind == PectinIntermediate ? "intermediate" : "unknown name, size rank kept");
     } else {
-        t->_rvSurfKind = 3;
+        t->_rvSurfKind = PectinUnnamed;
         ++t->_rvSurfTries;
     }
     if (v) CFRelease((void *)v);
@@ -1550,36 +1532,19 @@ static int pectin_surface_kind(PectinV3DTexture *t) {
 
 /* The picture that WindowServer takes of a window or a screen for another process. */
 static BOOL rv_tex_is_capture(PectinV3DTexture *t) {
-    return gIsWindowServer && pectin_surface_kind(t) == 2 && t->_rvSurfName[0] == 'S';
+    return gIsWindowServer && pectin_surface_kind(t) == PectinIntermediate && t->_rvSurfName[0] == 'S';
 }
 
 static int pectin_present_rank_size(PectinV3DTexture *t);
 static int pectin_present_rank(PectinV3DTexture *t) {
-    int r = pectin_present_rank_size(t);
-    if (!gIsWindowServer) return r;
-    if (!t || !t->_iosurface || !t->_contents || t->_width < 640 || t->_height < 400) return r;
-    const int kind = pectin_surface_kind(t);
-    /* Always accept WindowServer's real "CA Framebuffer" swapchain surfaces — even at
-     * macOS-synthesized scaled/HiDPI sizes like 1920x810 or 3072x1296. */
-    if (kind == 1) {
-        NSUInteger bpp = pectin_bpp(t->_pixelFormat);
-        if (bpp == 4 || bpp == 8) return (r > 0) ? r : 2;
+    if (gIsWindowServer && t && t->_iosurface && t->_contents && t->_width >= 640 && t->_height >= 400) {
+        const NSUInteger bpp = pectin_bpp(t->_pixelFormat);
+        if (bpp != 4 && bpp != 8) return 0;
+        const int kind = pectin_surface_kind(t);
+        const int rank = pectin_surface_rank(kind, __atomic_load_n(&gRvSeenCaFramebuffer, __ATOMIC_RELAXED));
+        if (rank >= 0) return rank;
     }
-    if (r <= 0) return r;
-    /* A known offscreen surface is never the screen; once the swap chain has been identified
-     * by name, unnamed screen-sized surfaces are not either */
-    if (kind == 2 || (kind == 3 && gRvSeenCaFramebuffer)) {
-        static int sNotFbLogs = 0;
-        if (sNotFbLogs < 32) {
-            ++sNotFbLogs;
-            PECTIN_PRESENT_LOG("not presented: sid=%u %lux%lu pf=%lu name=\"%s\" (size rank %d) is not a CA framebuffer",
-                              (unsigned)IOSurfaceGetID(t->_iosurface), (unsigned long)t->_width,
-                              (unsigned long)t->_height, (unsigned long)t->_pixelFormat,
-                              kind == 2 ? t->_rvSurfName : "", r);
-        }
-        return 0;
-    }
-    return r;
+    return pectin_present_rank_size(t);
 }
 
 static int pectin_present_rank_size(PectinV3DTexture *t) {
@@ -10980,7 +10945,7 @@ static void rv_cb_release_held(PectinV3DCommandBuffer *cb) {
     cb->_aheadUsed = YES;
     rv_cb_hold(cb, start->target);
     PectinV3DTexture *t = start->target;
-    if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
+    if (t && t->_iosurface && pectin_surface_kind(t) == PectinFramebuffer) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
     if (!cb->_rvCapture && rv_tex_is_capture(t)) cb->_rvCapture = [t retain];
     *(struct rv_pass_start *)mf_stream_begin(RV_AHEAD_BEGIN, _h, sizeof(*start)) = *start;
     mf_stream_end(YES);
@@ -11867,7 +11832,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     const BOOL bgra = source && (source->_pixelFormat == 80u || source->_pixelFormat == 81u);
     if (!source || !source->_iosurface ||
         (source->_pixelFormat != 115u && !bgra) ||
-        source->_width > 4096u || source->_height > 2160u || pectin_surface_kind(source) != 1) return;
+        source->_width > 4096u || source->_height > 2160u || pectin_surface_kind(source) != PectinFramebuffer) return;
     const uint32_t sid = IOSurfaceGetID(source->_iosurface);
     const uint32_t width = (uint32_t)source->_width, height = (uint32_t)source->_height;
     if (!sid || !width || !height) return;
@@ -12297,7 +12262,7 @@ static int pectin_present_timing_fd(void) {
     if (gDev.displayDirectedSwaps) {
         /* The IOMFB route bypasses doPresent. Count one CA framebuffer
          * per staging commit, excluding captures and offscreen work. */
-        if (gIsWindowServer && _presentTex && _presentTex->_iosurface && pectin_surface_kind(_presentTex) == 1)
+        if (gIsWindowServer && _presentTex && _presentTex->_iosurface && pectin_surface_kind(_presentTex) == PectinFramebuffer)
             mfcs_perf_take(NULL);
     }
     const double timingFlushed = timingFd >= 0 ? rv_host_seconds() : 0.0;
