@@ -33,7 +33,7 @@ The installer requires a typed confirmation before erasing a drive.
 func ask(_ text: String) throws -> String {
     print(text, terminator: " ")
     fflush(stdout)
-    guard let line = readLine() else { throw SetupError("Cancelled.") }
+    guard let line = readPrompt() else { throw SetupError("Cancelled.") }
     return line.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
@@ -363,11 +363,9 @@ func run(_ args: [String]) throws {
         print("All data on the selected drive will be erased.")
         try confirm("ERASE", drive)
         try Preparation.retryWrite(interactive: isatty(STDIN_FILENO) == 1) {
-            guard try Drive.list(protecting: sources + [file(".")]).contains(drive) else {
-                throw SetupError("The destination changed. Start over.")
-            }
             try drive.write(plan, verify: verify)
         } shouldRetry: { error in
+            try drive.recheck()
             print("\nCould not write to \(drive.name): \(error.localizedDescription)")
             print("Prepared images were kept. Close any Finder windows or apps using \(drive.name) and try again.")
             let answer = try ask("Retry writing to \(drive.name)? [Y/n]").lowercased()

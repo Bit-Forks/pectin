@@ -19,6 +19,8 @@ public struct Preparation {
         let fm = FileManager.default
         let base = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("build/prepare")
         let scratch = base.appendingPathComponent(UUID().uuidString)
+        let restoreInterrupts = catchInterrupts()
+        defer { restoreInterrupts() }
         try fm.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: scratch) }
         var arguments = ["-B", "tools/prepare/prepare.py", "--build", release.build,
@@ -46,7 +48,7 @@ public struct Preparation {
                 try attempt()
                 return
             } catch {
-                guard interactive, try shouldRetry(error) else { throw error }
+                guard interactive, interrupted == 0, try shouldRetry(error) else { throw error }
             }
         }
     }
