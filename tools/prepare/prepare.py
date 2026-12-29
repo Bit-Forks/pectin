@@ -148,6 +148,13 @@ def main():
         raise ValueError("Install Python 3.11 or newer with Homebrew.")
     if args.runtime is None and any(c in str(ROOT) for c in " ,"):
         raise ValueError("Use a checkout path without commas or spaces for the runtime compiler")
+    # Collect interactive account credentials and validate SSH keys before any
+    # slow unpacking, compiling, or Rosetta translation starts.
+    if args.size:
+        if args.ssh_key:
+            layout.authorized_keys(args.ssh_key, args.work / "authorized_keys")
+        if args.account:
+            layout.account(args.account, args.work / "account.plist", auto_login=args.auto_login)
     directory = ROOT / "build/prepare" / args.build
     directory.mkdir(exist_ok=True, parents=True)
     with (directory / "building.lock").open("a") as lock:

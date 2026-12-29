@@ -37,6 +37,19 @@ public struct Preparation {
         try Command.run("/opt/homebrew/bin/python3", arguments)
         if drive != nil { try use(scratch.appendingPathComponent("writes.json")) }
     }
+
+    public static func retryWrite(interactive: Bool,
+                                  attempt: () throws -> Void,
+                                  shouldRetry: (Error) throws -> Bool) throws {
+        while true {
+            do {
+                try attempt()
+                return
+            } catch {
+                guard interactive, try shouldRetry(error) else { throw error }
+            }
+        }
+    }
 }
 
 extension Drive {
