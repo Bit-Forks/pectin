@@ -22,6 +22,7 @@
 #include "act_led.hpp"
 #include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
+#include "sleep.hpp"
 #include "smc_pi5.hpp"
 #include "sysinfo_pi5.hpp"
 #include "usb_device.hpp"
@@ -155,6 +156,7 @@ void finish_search(bool selected) {
         // Not earlier, unless config.txt asks for it: a freeze during startup would restart the Pi
         // forever instead of showing where it stopped.
         watchdog::start();
+        sleep::start();
     }
 
     // Release deferred SD devices once startup disk numbering is settled.

@@ -86,6 +86,7 @@ SOURCES = [
     "fan_rp1.cpp",
     "pwrbtn_bcm2712.cpp",
     "watchdog_service.cpp",
+    "sleep.cpp",
     "smc_pi5.cpp",
     "boot_device.cpp",
     "panic_log.cpp",
@@ -370,7 +371,7 @@ def main() -> None:
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
-        "keystore_identity.cpp", "nvstore_ean.cpp",
+        "keystore_identity.cpp", "nvstore_ean.cpp", "sleep.cpp",
     }
     size_opt_sources = {
         "v3d_service.cpp", "v3d71_hw.cpp",

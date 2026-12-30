@@ -1712,7 +1712,6 @@ bool dvfs_set_hz(uint32_t hz, uint32_t skip_turbo, uint32_t *ack_out, bool relea
     if (release || (ceiling && hz > ceiling)) hz = ceiling;
     const uint32_t ack = hz ? clock_locked<kClkArm>(hz, skip_turbo) : 0;
     if (release) __atomic_store_n(&g.arm_governed, false, __ATOMIC_RELEASE);
-    kpi_IOLockUnlock(g.lock);
     const bool called = ack != 0;
     if (ack_out) *ack_out = called ? ack : 0u;
     if (called && ack != 0u) {
@@ -1720,6 +1719,7 @@ bool dvfs_set_hz(uint32_t hz, uint32_t skip_turbo, uint32_t *ack_out, bool relea
         __atomic_store_n(&gd.cur_hz, ack, __ATOMIC_RELEASE);
         gd.st.idx = dv::index_of_rate(gd.table, ack);
     }
+    kpi_IOLockUnlock(g.lock);
     if (!called || !dv::ack_accepted(hz, ack)) {
         ++gd.set_failures;
         ++gd.consecutive_failures;
@@ -1968,6 +1968,26 @@ void cpu_dvfs_start() noexcept {
          gd.enabled ? "starts after the 60 s boot hold" : "off", why ? " - " : "", why ? why : "");
     if (!gd.enabled && on == 0u) set_state_text("off (pi5_dvfs=0)");
     kpi_IOCreateThread(cpu_dvfs_thread, nullptr);
+}
+
+/* Falling asleep is work, and the governor's thread stops before it can lower the clock again. */
+void set_asleep(bool asleep) noexcept {
+    if (!g.ready) return;
+    kpi_IOLockLock(g.lock);
+    if (g.clocks.asleep != asleep) {
+        g.clocks.asleep = asleep;
+        const Rates cap = g.clocks.limits(clock_limited());
+        __atomic_store_n(&g.arm_ceiling, cap.arm, __ATOMIC_RELEASE);
+        // The governor changes the clock only for a new level, so it needs the one it knows back.
+        const bool governed = __atomic_load_n(&g.arm_governed, __ATOMIC_ACQUIRE);
+        const uint32_t arm = governed && gd.cur_hz < cap.arm ? gd.cur_hz : cap.arm;
+        // A change of the ARM clock can move V3D as well.
+        const uint32_t arm_ack = clock_locked<kClkArm>(arm, kDvfsSkipTurbo);
+        const uint32_t v3d_ack = clock_locked<kClkV3d>(cap.v3d);
+        klog("[pectin:clock] %s: ARM/V3D %u/%u MHz\n", asleep ? "falling asleep" : "awake",
+             arm_ack / 1000000u, v3d_ack / 1000000u);
+    }
+    kpi_IOLockUnlock(g.lock);
 }
 
 void cpu_dvfs_status(CpuDvfsStatus &out) noexcept {

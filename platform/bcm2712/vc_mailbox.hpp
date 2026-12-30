@@ -180,6 +180,8 @@ bool get_otp_private_key(uint8_t out_key[32]) noexcept;
 bool gencmd(const char *cmd, char *out, uint32_t out_len, uint32_t *out_status = nullptr) noexcept;
 
 uint32_t restore_v3d_clock() noexcept;
+/* The lowest CPU and GPU clocks while the board sleeps, and the previous ones afterwards. */
+void set_asleep(bool asleep) noexcept;
 
 /* Cortex-A76 idle <-> boost governor (cpu_dvfs_governor.hpp). init() starts it
  * unless the boot-arg pi5_dvfs=0 is set; it then owns the ARM clock and moves it between the
