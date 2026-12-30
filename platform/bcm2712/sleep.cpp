@@ -4,6 +4,7 @@
 #include "service_class.hpp"
 #include "uart_log.hpp"
 #include "vc_mailbox.hpp"
+#include "wifi_cyw43455.hpp"
 
 namespace pectin::sleep {
 namespace {
@@ -25,7 +26,10 @@ bool define() noexcept {
                   +[](const void *) noexcept -> const OSMetaClass * { return service.type.as_meta(); });
         // Unlike the messages for sleep and wake, this also reports a wake with the screen off.
         set_vslot(methods, kpi::kSlotSetPowerState, +[](void *, uint64_t state, IOService *) noexcept -> IOReturn {
-            mbox::set_asleep(state == 0);
+            const bool asleep = state == 0;
+            if (asleep) wifi::set_asleep(true);
+            mbox::set_asleep(asleep);   // last, because the work before it is faster at full speed
+            if (!asleep) wifi::set_asleep(false);
             return kIOReturnSuccess;   // kIOPMAckImplied
         });
     });

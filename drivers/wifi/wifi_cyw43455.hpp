@@ -5,4 +5,7 @@ namespace pectin::wifi {
 // Run once before starting the Bluetooth GPIO worker. Opt-in via pi5_wifi=1.
 void probe() noexcept;
 
+// Falling asleep returns once the radio is off. Waking only starts it, and macOS joins the network again later.
+void set_asleep(bool asleep) noexcept;
+
 }  // namespace pectin::wifi
