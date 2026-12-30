@@ -44,6 +44,7 @@ extern "C" int kpi_OSKextLoadKextWithIdentifier(const char *id) {
     return record("host") ? 0 : static_cast<int>(0xdc008001);
 }
 extern "C" void pectin_darwin_iolog_tramp(const char *, const uint64_t *, size_t) {}
+void pectin::sleep::start() noexcept {}
 extern "C" { pectin::IORecursiveLock *kpi_OSKext_sKextLock; }
 extern "C" { uint64_t *volatile pectin_kept_sites; }
 extern "C" void *kpi_IOMallocData(size_t size) {

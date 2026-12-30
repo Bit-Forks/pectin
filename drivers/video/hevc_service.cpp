@@ -517,6 +517,20 @@ bool layout(Camera &c,const CameraBuffers &b,uint64_t &end) noexcept {
     end=p.at;
     return p.ok;
 }
+} // namespace
+void system_sleep() noexcept {
+    if (!g.setup) return;
+    kpi_IOLockLock(g.setup);
+    kpi_IOLockLock(g.lock);
+    while (g.decoding || g.converting) (void)kpi_IOLockSleep(g.lock,&g.event,kThreadUnint);
+}
+void system_wake() noexcept {
+    if (!g.setup) return;
+    engine::system_wake();
+    kpi_IOLockUnlock(g.lock);
+    kpi_IOLockUnlock(g.setup);
+}
+namespace {
 
 // ---- submit ----
 #ifndef HEVC_COPIED

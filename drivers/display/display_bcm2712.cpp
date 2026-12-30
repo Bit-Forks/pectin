@@ -101,6 +101,7 @@ struct DisplayState {
     uint32_t clear_bytes = 0u;     /* part of the reused buffer to blank before a mode change */
     bool mode_busy = false;
     bool kms_uncertain = false;
+    bool lost_power = false;       /* in a deep sleep, and the output has not been set up since */
     bool blocked() const noexcept { return __atomic_load_n(&kms_uncertain, __ATOMIC_ACQUIRE); }
     // A late failure cannot prove which address the hardware still reads.
     ScanoutStorage held_candidate{};
@@ -4788,6 +4789,11 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
         const auto *sink = d.has_edid ? &d.edid_mode : nullptr;
         hdmi_kms::ModeSetResult res{};
         kpi_IOLockLock(d.fb_lock);
+        if (d.lost_power) {
+            load_filter(d);
+            if (!d.secondary && g_film.layers.forget()) film_ended_locked(); // its colors are gone too
+            d.lost_power = false;
+        }
         (void)hdmi_kms::set_mode(d.port, d.active_kms_timing, scan_phys(d, d.scan_front), d.fb.stride,
                                  list_base(d.secondary), !sink || sink->is_hdmi, sink && sink->scdc_supported, res, nullptr);
         if (res.pclk_hz) {
@@ -5144,6 +5150,41 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
 }
 
 }  // namespace
+
+// The locks keep every picture, pointer and mode change away from the hardware until system_wake().
+[[gnu::cold, clang::minsize]] void system_sleep() noexcept {
+    if (!g_dual_lock) return;
+    kpi_IOLockLock(g_dual_lock);
+    DisplayState *const displays[] = {&g_primary, &g_secondary};
+    for (auto *d : displays)
+        if (d->present_lock) kpi_IOLockLock(d->present_lock);
+    for (auto *d : displays)
+        if (d->kms_active && d->signal != DisplayState::Signal::off) hdmi_audio::invalidate_link(d->port);
+    for (auto *d : displays)
+        if (d->fb_lock) kpi_IOLockLock(d->fb_lock);
+    if (!g_primary.kms_active && g_primary.fb_is_firmware)
+        klog("[pectin:disp] the firmware's picture does not come back after sleep\n");
+    for (auto *d : displays) {
+        if (!d->kms_active || d->blocked()) continue;
+        if (d->signal != DisplayState::Signal::off) (void)hdmi_kms::disable_port(d->port);
+        d->signal = DisplayState::Signal::off;
+        d->woken_us = 0u;
+        d->lost_power = true;
+    }
+}
+
+// An output starts again when macOS wants a picture, as after the display was turned off.
+[[gnu::cold, clang::minsize]] void system_wake() noexcept {
+    if (!g_dual_lock) return;
+    if (g_primary.lost_power || g_secondary.lost_power) hdmi_kms::power_lost();
+    DisplayState *const displays[] = {&g_primary, &g_secondary};
+    for (auto *d : displays) {
+        if (d->fb_lock) kpi_IOLockUnlock(d->fb_lock);
+        if (d->present_lock) kpi_IOLockUnlock(d->present_lock);
+    }
+    kpi_IOLockUnlock(g_dual_lock);
+    wake_monitor_watch();
+}
 
 [[gnu::cold, clang::minsize]] void addon_monitor(const uint8_t *edid) noexcept {
     static uint8_t *copy = nullptr;

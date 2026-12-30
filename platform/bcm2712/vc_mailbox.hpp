@@ -105,6 +105,8 @@ struct EdidMode {
 bool prepare() noexcept;
 bool init() noexcept;
 bool is_ready() noexcept;
+void system_sleep() noexcept; // keeps the mailbox locked until system_wake()
+void system_wake() noexcept;
 // Switches the HEVC and ISP clocks on, once per start, after the caller has
 // validated the device tree. Then the decoder's version and registers are valid.
 [[nodiscard]] bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept;

@@ -181,6 +181,7 @@ bool usable() noexcept { return !dead; }
 bool suitable() noexcept { return true; }
 bool healthy() noexcept { return true; }
 bool start() noexcept { return !dead; }
+void system_wake() noexcept {}
 uint32_t reason() noexcept { return 0; }
 namespace { std::atomic<Space *> current{nullptr}; }
 void enter(Space &s,std::atomic<Space *> &mine,std::atomic<Space *> &other) {

@@ -1925,6 +1925,22 @@ void cpu_dvfs_thread(void *) {
 
 }  // namespace
 
+// No call may be under way while the firmware sleeps.
+void system_sleep() noexcept {
+    if (g.lock) kpi_IOLockLock(g.lock);
+}
+
+// The firmware starts with its own clock rates again.
+void system_wake() noexcept {
+    if (!g.lock) return;
+    if (g.initialized) {
+        apply_locked(true, true, false);
+        if (__atomic_load_n(&g.arm_governed, __ATOMIC_ACQUIRE)) (void)clock_locked<kClkArm>(gd.cur_hz);
+    }
+    __atomic_store_n(&g.hevc_claimed, false, __ATOMIC_RELEASE);
+    kpi_IOLockUnlock(g.lock);
+}
+
 void cpu_dvfs_start() noexcept {
     setup_mbox_irq();
     uint32_t on = 1u, ms = dv::kDefaultSampleMs, up = dv::kDefaultUpPermille / 10u;

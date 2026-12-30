@@ -166,6 +166,7 @@ struct CamPortState {
     bool power_on;
     bool probed;
     bool streaming;
+    bool resume; /* was streaming when the system went to sleep */
     bool i2c_ready;
     bool irq_enabled;
     IOSimpleLock *irq_lock;
@@ -173,6 +174,8 @@ struct CamPortState {
     SensorProbeResult probe;
     const CamSensorOps *ops;
     CamModeSpec active_mode;
+    uint32_t mode_idx;
+    bool test_pattern;
     uint32_t dphy_version;
     uint32_t stride_bytes;
     uint32_t frame_bytes;
@@ -443,6 +446,8 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
         return false;
     }
     ps.active_mode = mode;
+    ps.mode_idx = mode_idx;
+    ps.test_pattern = test_pattern;
 
     /* 2. Compute 64-byte cache-safe stride & allocate uncached DMA buffers */
     const uint32_t stride = csi_stride(mode.width);
@@ -682,6 +687,33 @@ bool stop_capture(uint32_t port) noexcept {
     if (!g_cam || port >= kNumCamPorts) return false;
     platform::ScopedIoLock guard(g_cam->lock);
     return stop_capture_locked(*g_cam, port);
+}
+
+/* The lock stays taken until system_wake(), on the same thread. */
+void system_sleep() noexcept {
+    if (!g_cam) return;
+    kpi_IOLockLock(g_cam->lock);
+    for (uint32_t port = 0; port < kNumCamPorts; ++port) {
+        CamPortState &ps = g_cam->ports[port];
+        ps.resume = ps.streaming;
+        (void)stop_capture_locked(*g_cam, port);
+        if (ps.power_on) set_cam_power(*g_cam, kCamPorts[port], false);
+        ps.power_on = false;
+    }
+}
+
+void system_wake(bool rp1_back) noexcept {
+    if (!g_cam) return;
+    for (uint32_t port = 0; port < kNumCamPorts; ++port) {
+        CamPortState &ps = g_cam->ports[port];
+        if (!rp1_back) {
+            ps.probed = false;
+            ps.mmio_mapped = false;
+        } else if (ps.resume) {
+            (void)start_capture_locked(*g_cam, port, ps.mode_idx, ps.test_pattern);
+        }
+    }
+    kpi_IOLockUnlock(g_cam->lock);
 }
 
 bool capture_memory(uint32_t port, IOBufferMemoryDescriptor *(&out)[CamFrameRing::kBuffers]) noexcept {

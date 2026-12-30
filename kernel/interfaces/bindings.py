@@ -378,6 +378,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_PMinit", "__ZN9IOService6PMinitEv"),
     ("kpi_IOService_joinPMtree", "__ZN9IOService10joinPMtreeEPS_"),
     ("kpi_IOService_getPMRootDomain", "__ZN9IOService15getPMRootDomainEv"),
+    ("kpi_IOPMrootDomain_publishFeature", "__ZN14IOPMrootDomain14publishFeatureEPKc"),
     ("kpi_IOPMrootDomain_registerPMSettingController", "__ZN14IOPMrootDomain27registerPMSettingControllerEPPK8OSSymbolPFiP8OSObjectS2_S5_mES5_mPS5_"),
     ("kpi_registerPrioritySleepWakeInterest", "_registerPrioritySleepWakeInterest"),
     ("kpi_OSSymbol_withCString", "__ZN8OSSymbol11withCStringEPKc"),

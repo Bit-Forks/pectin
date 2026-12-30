@@ -65,6 +65,11 @@ bool capture_memory(uint32_t port, IOBufferMemoryDescriptor *(&out)[CamFrameRing
 bool set_exposure_lines(uint32_t port, uint32_t lines) noexcept;
 bool set_analog_gain_x256(uint32_t port, uint32_t gain_x256) noexcept;
 
+/* System sleep: stop both ports and switch their sensors off. On wake, a port that was
+ * capturing starts again. Nothing touches RP1 in between, or after it failed to come back. */
+void system_sleep() noexcept;
+void system_wake(bool rp1_back) noexcept;
+
 /* Dump RP1 D-PHY / MIPICFG / CSI2 status, discard counters, and CH0 debug to UART + IOLog. */
 void dump_diagnostics(uint32_t port) noexcept;
 

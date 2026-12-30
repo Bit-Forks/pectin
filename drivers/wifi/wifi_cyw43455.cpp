@@ -171,9 +171,9 @@ void probe() noexcept {
     }
 }
 
-void set_asleep([[maybe_unused]] bool asleep) noexcept {
+void set_asleep([[maybe_unused]] bool asleep, [[maybe_unused]] bool deep) noexcept {
 #if PECTIN_WIFI_NATIVE_RUNTIME
-    native::set_asleep(asleep);
+    native::set_asleep(asleep, deep);
 #endif
 }
 

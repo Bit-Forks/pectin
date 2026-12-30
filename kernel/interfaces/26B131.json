@@ -273,12 +273,14 @@
         "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
         "kSlotSetAggressiveness": [254, "__ZN9IOService17setAggressivenessEmm"],
         "kSlotSetPowerState": [259, "__ZN9IOService13setPowerStateEmPS_"],
+        "kSlotMaxCapabilityForDomainState": [260, "__ZN9IOService27maxCapabilityForDomainStateEm"],
         "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
         "kSlotStart": [190, "__ZN9IOService5startEPS_"],
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],
         "kSlotMatchPropertyTableScore": [205, "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi"],
         "kSlotMatchPropertyTable": [206, "__ZN9IOService18matchPropertyTableEP12OSDictionary"],
         "kSlotGetWorkLoop": [215, "__ZNK9IOService11getWorkLoopEv"],
+        "kSlotCallPlatformFunction": [221, "__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_"],
         "kSlotNewUserClient5": [244, "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient"],
         "kSlotNewUserClient4": [245, "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient"]
       }

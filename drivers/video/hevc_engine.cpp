@@ -159,10 +159,13 @@ void isr(OSObject *,void *,IOService *nub,int source) noexcept {
     kpi_IOSimpleLockUnlock(line.lock);
 }
 bool bind() noexcept {
-    auto *entry=kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/hevc");
-    if (!entry) return false;
-    line.nub=static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry,"IOService"));
-    line.lock=kpi_IOSimpleLockAlloc();
+    const bool bound=line.nub;      // before a sleep
+    if (!bound) {
+        auto *entry=kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/hevc");
+        if (!entry) return false;
+        line.nub=static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry,"IOService"));
+        line.lock=kpi_IOSimpleLockAlloc();
+    }
     if (!line.nub || !line.lock || !irqbus::map_once()) return false;
     // Exact C0 startup word, then the two-way mask test. No source is foreign.
     if (irqbus::read()!=0x444444u || irqbus::read()!=0x444444u) return false;
@@ -173,8 +176,9 @@ bool bind() noexcept {
     irqbus::write(0);
     if (on!=enabled_hevc || irqbus::read()) return false;
     // The handler and its state are static and stay registered until reboot.
-    return kpi_IOService_registerInterrupt(line.nub,0,reinterpret_cast<OSObject *>(line.nub),isr,nullptr)==kIOReturnSuccess &&
-        kpi_IOService_enableInterrupt(line.nub,0)==kIOReturnSuccess && irqbus::relay(130,true);
+    return bound ||
+        (kpi_IOService_registerInterrupt(line.nub,0,reinterpret_cast<OSObject *>(line.nub),isr,nullptr)==kIOReturnSuccess &&
+         kpi_IOService_enableInterrupt(line.nub,0)==kIOReturnSuccess && irqbus::relay(130,true));
 }
 // Writes one phase, starts it and sleeps until its interrupt.
 bool phase(const hfe_write *w,unsigned n,uint32_t wanted) noexcept {
@@ -265,6 +269,14 @@ bool start() noexcept {
     __atomic_store_n(&life,running,__ATOMIC_RELEASE);
     klog("[pectin:hevc] service ready\n");
     return true;
+}
+void system_wake() noexcept {
+    if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return;
+    if (current) current->reachable=false;
+    current=nullptr;
+    asked=0;
+    __atomic_store_n(&life,cold,__ATOMIC_RELEASE);
+    if (!start()) klog("[pectin:hevc] decoder not ready after sleep\n");
 }
 bool isolate(Space &s) noexcept {
     if (!s.reachable) return true;

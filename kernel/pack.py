@@ -158,25 +158,7 @@ def main():
         print(f"[pectin:pack] Wi-Fi firmware: PA={WIFI_FW_PA:#x}, bytes={len(wifi_payload)}, "
               f"CRC32={zlib.crc32(wifi_payload):08x}, reserved_end={BT_HCD_PA:#x}")
 
-    # 1. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 @ 0x1c00030000 + Aff1 PSCI)
-    # PECTIN_EL2_SRC_DIR: build the EL2 stub from another directory (local diagnostic copy).
-    el2_src = Path(os.environ.get("PECTIN_EL2_SRC_DIR", str(SRC)))
-    ld_script = el2_src / "resident.ld"
-    subprocess.run([
-        "aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror", "-mcpu=cortex-a76",
-        "-DTARGET_PI5", "-Wl,-T," + str(ld_script),
-        f"-Wl,--defsym=resident_base={EL2_PA},--defsym=resident_bytes={EL2_BYTES}",
-        str(el2_src / "cpu.S"), str(el2_src / "el2.c"),
-        "-o", str(WORK / "vma2_el2_pi5.elf")
-    ], check=True)
-    subprocess.run([
-        "aarch64-elf-objcopy", "-O", "binary",
-        str(WORK / "vma2_el2_pi5.elf"), str(WORK / "vma2_el2_pi5.bin")
-    ], check=True)
-    el2_blob = (WORK / "vma2_el2_pi5.bin").read_bytes()
-    print(f"[pectin:pack] Built vma2_el2_pi5.bin: {len(el2_blob)} bytes")
-
-    # 2. Patch Apple DeviceTree.vma2macosap.bin for REAL Raspberry Pi 5 (BCM2712)
+    # 1. Patch Apple DeviceTree.vma2macosap.bin for REAL Raspberry Pi 5 (BCM2712)
     dt = DeviceTree(DT_IN.read_bytes())
     dt.resolve_placeholders()
 
@@ -667,6 +649,26 @@ nvram_done:
     panic_log_asm = keep_panic_log(DT_PA + dt_offs["/device-tree/pram/reg"][0],
                                    DT_PA + dt_offs["/device-tree/chosen/pectin-panic-log"][0], PANIC_LOG_PA, PANIC_SIZE)
     (WORK / "vma2_pi5.dt").write_bytes(dt_blob)
+
+    # 2. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 @ 0x1c00030000 + Aff1 PSCI)
+    # PECTIN_EL2_SRC_DIR: build the EL2 stub from another directory (local diagnostic copy).
+    el2_src = Path(os.environ.get("PECTIN_EL2_SRC_DIR", str(SRC)))
+    ld_script = el2_src / "resident.ld"
+    subprocess.run([
+        "aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror", "-mcpu=cortex-a76",
+        "-DTARGET_PI5", "-Wl,-T," + str(ld_script),
+        f"-DFIRMWARE_TREE_RECORD_PA={DT_PA + off_fdt:#x}ULL",
+        f"-Wl,--defsym=resident_base={EL2_PA},--defsym=resident_bytes={EL2_BYTES}",
+        str(el2_src / "cpu.S"), str(el2_src / "el2.c"),
+        "-o", str(WORK / "vma2_el2_pi5.elf")
+    ], check=True)
+    subprocess.run([
+        "aarch64-elf-objcopy", "-O", "binary",
+        str(WORK / "vma2_el2_pi5.elf"), str(WORK / "vma2_el2_pi5.bin")
+    ], check=True)
+    el2_blob = (WORK / "vma2_el2_pi5.bin").read_bytes()
+    print(f"[pectin:pack] Built vma2_el2_pi5.bin: {len(el2_blob)} bytes")
+
     print(f"[pectin:pack] DT: /chosen/firmware-fdt @+{hex(off_fdt)} (Stage-1 records the firmware FDT from x0)")
     fdt_patch_asm = f"""
     /* The Pi firmware enters kernel_2712.img with x0 = its flattened device tree (Linux arm64
