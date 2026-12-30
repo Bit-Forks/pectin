@@ -1632,10 +1632,9 @@ bool setup_queue_memory() noexcept {
     constexpr uint32_t pages = 1u + queue::slots / tables_per_page;
     auto *tables = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, pages * kHostPageSize, kHostPageSize);
     auto *bounce = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, kDmaBufBytes, kHostPageSize);
-    port.guard = port.guard ? port.guard : kpi_IOLockAlloc();
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(tables);
     port.bounce = reinterpret_cast<IOMemoryDescriptor *>(bounce);
-    bool ok = tables && bounce && port.guard &&
+    bool ok = tables && bounce &&
               kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess &&
               kpi_IOGeneralMemoryDescriptor_prepare(port.bounce, kIODirectionInOut) == kIOReturnSuccess;
     if (ok) {
@@ -2398,7 +2397,8 @@ bool register_service() noexcept {
     }
 
     g_ctl.lock = kpi_IOLockAlloc();
-    if (!g_ctl.lock || !setup_dma_buffers()) {
+    g_queue_port.guard = kpi_IOLockAlloc();   // for a card that doesn't queue as well
+    if (!g_ctl.lock || !g_queue_port.guard || !setup_dma_buffers()) {
         klog("[pectin:sd] failed to allocate lock/DMA buffers\n");
         return false;
     }
