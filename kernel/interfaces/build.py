@@ -4,6 +4,7 @@ suite (`pi5_kext`) into macOS 27.2.1 `vma2_arm64_e.img`.
 
 Memory placement inside Apple's Xsan file system (acfs), which host_kext.py puts out of service:
   - RX (.text)          : 0xfffffe0009a50000 .. 0xfffffe0009ae1830 (582 KiB max, up to acfs's start function)
+  - RX of TAIL_SOURCES  : 0xfffffe0009ae1cc0 .. 0xfffffe0009ae4000 (  9 KiB max, after acfs's stop function)
   - EL1 support         : 0xfffffe0009ae4000 .. 0xfffffe0009ae8000 ( 16 KiB, translation/el1.py)
   - Add-on slot         : 0xfffffe0009ae8000 .. 0xfffffe0009af8000 ( 64 KiB, addon_slot.h)
   - RO (.rodata)        : 0xfffffe0009af8000 .. 0xfffffe0009b20774 (161 KiB max, up to acfs's import stubs)
@@ -30,6 +31,10 @@ from kernel.translation.el1 import KEPT_SITES_VA, SHIM_REGION, SHIM_VA, VIRT_BAS
 # Page aligned, so that no section's alignment moves its start.
 KEXT_RX_VA = 0xfffffe0009a50000
 KEXT_RX_MAX = 0x91830  # up to acfs's start function, which XNU still calls
+# The rest of acfs's code up to the EL1 support. In 26B131 only acfs itself branches to it. The other kexts point there
+# in three imports of acfsctl, which host_kext.py stops from starting.
+KEXT_TAIL_VA = 0xfffffe0009ae1cc0
+KEXT_TAIL_MAX = SHIM_VA - KEXT_TAIL_VA
 KEXT_RO_VA = 0xfffffe0009af8000
 KEXT_RO_MAX = 0x28774  # up to acfs's import stubs
 KEXT_RW_VA = KEPT_SITES_VA
@@ -49,6 +54,9 @@ def empty_addon_slot() -> bytes:
     """struct addon_slot with no entry; the zeros replace Apple's unused code."""
     return struct.pack("<16sII", b"PI5 ADDON SLOT 1", ADDON_SLOT_BYTES, 0).ljust(ADDON_SLOT_BYTES, b"\0")
 
+
+# These go to KEXT_TAIL_VA. No function that replaces one of Apple's can be among them.
+TAIL_SOURCES = ("panic_log.cpp", "act_led.cpp", "cpu_report.cpp", "watchdog_service.cpp")
 
 SOURCES = [
     "vc_mailbox.cpp",
@@ -400,6 +408,7 @@ def main() -> None:
         f'INCLUDE "{build / f"wifi_native_{name}_addrs.ld"}"\n' for name in ("boot", "wcl")
     ) if native_wifi else ""
     usb_hooks = {p.hook for p in apple_usb.BRANCH_PATCHES} | {p.wrapper for p in apple_usb.GOT_PATCHES}
+    tail = " ".join(f"*/{Path(name).stem}.o" for name in TAIL_SOURCES)
     ld_path.write_text(f"""
 INCLUDE "{build / 'vma2_kpi_addrs.ld'}"
 INCLUDE "{build / 'nvstore_kpi_addrs.ld'}"
@@ -412,10 +421,13 @@ pectin_addon_slot = {ADDON_SLOT_VA:#x};
 SECTIONS {{
   . = {KEXT_RX_VA:#x};
   .text : ALIGN(16) {{
-    *(.text.startup*)
-    *(.text*)
+    *(EXCLUDE_FILE({tail}) .text.startup* EXCLUDE_FILE({tail}) .text*)
   }}
   _rx_end = .;
+
+  . = {KEXT_TAIL_VA:#x};
+  .text_tail : ALIGN(16) {{ *(.text*) }}
+  _tail_end = .;
 
   . = {KEXT_RO_VA:#x};
   .rodata : ALIGN(16) {{
@@ -466,6 +478,12 @@ SECTIONS {{
         check=True,
     )
 
+    tail_bin = rx_bin.with_name(rx_bin.name.replace("_rx", "_tail"))
+    subprocess.run(
+        ["llvm-objcopy", "-O", "binary", "-j", ".text_tail", str(elf_path), str(tail_bin)],
+        check=True,
+    )
+
     nm_out = subprocess.check_output(["llvm-nm", str(elf_path)], text=True)
     syms: dict[str, int] = {}
     for line in nm_out.splitlines():
@@ -479,10 +497,12 @@ SECTIONS {{
     ro_bytes = ro_bin.read_bytes()
     rx_bytes = rx_bin.read_bytes()
     rw_bytes = rw_bin.read_bytes()
+    tail_bytes = tail_bin.read_bytes()
     if args.synthetic_kpi:
         ro_bin.unlink(missing_ok=True)
         rx_bin.unlink(missing_ok=True)
         rw_bin.unlink(missing_ok=True)
+        tail_bin.unlink(missing_ok=True)
     ro_span = syms["_ro_end"] - KEXT_RO_VA
     rx_span = syms["_rx_end"] - KEXT_RX_VA
     rw_span = syms["_rw_end"] - KEXT_RW_VA
@@ -495,10 +515,12 @@ SECTIONS {{
     assert 0 < len(rx_bytes) <= KEXT_RX_MAX and rx_span <= KEXT_RX_MAX, (
         f"RX overflow: {rx_span:#x} > {KEXT_RX_MAX:#x}"
     )
+    assert len(tail_bytes) <= KEXT_TAIL_MAX, f"RX tail overflow: {len(tail_bytes):#x} > {KEXT_TAIL_MAX:#x}"
     assert rw_span <= KEXT_RW_MAX, f"RW overflow: {rw_span:#x} > {KEXT_RW_MAX:#x}"
 
     print(
-        f"[pectin:kext] Built clean C++20 suite: RX={len(rx_bytes)}B @ {KEXT_RX_VA:#x} | "
+        f"[pectin:kext] Built clean C++20 suite: RX={len(rx_bytes)}B @ {KEXT_RX_VA:#x} + "
+        f"{len(tail_bytes)}B @ {KEXT_TAIL_VA:#x} | "
         f"RO={len(ro_bytes)}B @ {KEXT_RO_VA:#x} | "
         f"RW(data+bss)={rw_span}B ({len(rw_bytes)}B init) @ {KEXT_RW_VA:#x} | "
         f"entry={entry_va:#x}"
@@ -518,6 +540,8 @@ SECTIONS {{
 
     rx_off = KEXT_RX_VA - VIRT_BASE
     kc[rx_off : rx_off + len(rx_bytes)] = rx_bytes
+    tail_off = KEXT_TAIL_VA - VIRT_BASE
+    kc[tail_off : tail_off + len(tail_bytes)] = tail_bytes
 
     rw_off = KEXT_RW_VA - VIRT_BASE
     kc[rw_off : rw_off + rw_span] = b"\x00" * rw_span
