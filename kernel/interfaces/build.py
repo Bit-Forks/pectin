@@ -73,6 +73,7 @@ SOURCES = [
     "v3d_service.cpp",
     "display_iommu.cpp",
     "display_bcm2712.cpp",
+    "monitor_service.cpp",
     "hdmi_kms_bcm2712.cpp",
     "hdmi_audio_bcm2712.cpp",
     "hdmi_audio_iokit.cpp",
@@ -371,7 +372,8 @@ def main() -> None:
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
-        "keystore_identity.cpp", "nvstore_ean.cpp", "sleep.cpp",
+        "keystore_identity.cpp", "nvstore_ean.cpp", "sleep.cpp", "monitor_service.cpp",
+        "wifi_native_boot.cpp",
     }
     size_opt_sources = {
         "v3d_service.cpp", "v3d71_hw.cpp",

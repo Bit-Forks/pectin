@@ -134,6 +134,10 @@ bool read_ddc_edid_on_port(uint32_t port, uint8_t out_edid[256], uint32_t *out_l
                            uint32_t *out_attempts = nullptr) noexcept;
 /* Write one HDMI 2.0 SCDC register (7-bit I2C slave 0x54) on HDMI port 0/1 DDC bus. */
 bool scdc_write(uint32_t port, uint8_t reg, uint8_t val) noexcept;
+/* A DDC/CI message to the monitor's controls (up to 32 bytes with 0x51 in front), and its answer (up to 128). */
+inline constexpr uint8_t kDdcCiAddress = 0x37u;
+bool ddc_ci_send(uint32_t port, const uint8_t *bytes, uint32_t count) noexcept;
+bool ddc_ci_receive(uint32_t port, uint8_t *out, uint32_t count) noexcept;
 /* Synthesize a VESA CVT Reduced Blanking timing for (w, h, hz). */
 void compute_cvt_rb_timing(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &out) noexcept;
 

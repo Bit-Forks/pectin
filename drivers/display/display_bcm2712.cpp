@@ -26,6 +26,7 @@
 #include "hdmi_audio_bcm2712.hpp"
 #include "display_hotplug.hpp"
 #include "vc_mailbox.hpp"
+#include "monitor_service.hpp"
 #include "platform.hpp"
 #include "vma2_kpi.hpp"
 #include "v3d71_hw.hpp"
@@ -2784,6 +2785,12 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     return true;
 }
 
+bool monitor_port(const IOService *framebuffer, uint32_t &port) noexcept {
+    const DisplayState &d = mfb_display(framebuffer);
+    port = d.port;
+    return __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
+}
+
 [[gnu::cold, clang::minsize]] void register_mobile_framebuffer(IOService *prov) noexcept {
     if (g_primary.mfb_instance || !prov || !g_primary.fb_md) return;
     const int krc = kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
@@ -2841,6 +2848,7 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     g_dual_lock = kpi_IOLockAlloc();
     if (create_mobile_framebuffer(g_primary, prov)) {
         kpi_IOService_registerService(static_cast<IOService *>(g_primary.mfb_instance), 0u);
+        monitor_service::publish(static_cast<IOService *>(g_primary.mfb_instance), monitor_port);
     }
 }
 
@@ -4094,6 +4102,7 @@ namespace {
     publish_mode_properties(g_primary, static_cast<IOService *>(g_primary.mfb_instance));
     __atomic_store_n(&g_dual_published, true, __ATOMIC_RELEASE);
     kpi_IOService_registerService(static_cast<IOService *>(g_secondary.mfb_instance), 0u);
+    monitor_service::publish(static_cast<IOService *>(g_secondary.mfb_instance), monitor_port);
 }
 
 } // namespace

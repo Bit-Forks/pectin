@@ -257,7 +257,9 @@ struct IOExternalMethodArguments {
     IOMemoryDescriptor *structureOutputDescriptor;
     uint32_t structureOutputMaximumSize;
     uint32_t _pad6;
+    OSObject **structureVariableOutputData;
 };
+static_assert(__builtin_offsetof(IOExternalMethodArguments, structureVariableOutputData) == 0x78);
 
 struct IOExternalMethodDispatch;
 

@@ -719,13 +719,23 @@ bool edid_block0_header_ok(const uint8_t block[128]) noexcept {
 }
 
 /* One ml_io_map per DDC controller for the life of the kernel (read_ddc_edid used to map on
- * every call; the hot-plug monitor reads EDID and probes repeatedly). Only the display driver
- * touches these controllers: register_display() at boot, then its monitor thread. */
+ * every call; the hot-plug monitor reads EDID and probes repeatedly). register_display() is the
+ * first to use one, before anything else runs. Later the monitor thread, mode changes and apps
+ * that control the monitor take turns. */
 MmioRegion g_ddc[2]{};
+IOLock *g_ddc_lock = nullptr;
+
+struct DdcTurn {
+    DdcTurn() noexcept { if (g_ddc_lock) kpi_IOLockLock(g_ddc_lock); }
+    ~DdcTurn() { if (g_ddc_lock) kpi_IOLockUnlock(g_ddc_lock); }
+    DdcTurn(const DdcTurn &) = delete;
+    DdcTurn &operator=(const DdcTurn &) = delete;
+};
 
 bool ddc_region(uint32_t port, MmioRegion &out) noexcept {
     bus_contract::Resource range{};
     if (!bus_contract::lookup(port, range)) return false;
+    if (!g_ddc_lock) g_ddc_lock = kpi_IOLockAlloc();
     if (!g_ddc[port].valid() && !g_ddc[port].map(range.base, range.size)) return false;
     out = g_ddc[port];
     return true;
@@ -999,6 +1009,7 @@ uint8_t *g_full_edid[2];
     if (!full) full = static_cast<uint8_t *>(kpi_IOMallocData(::edid::max_blocks * ::edid::block_size));
     if (!full) return;
     mem_copy(full, edid, 2u * ::edid::block_size);
+    DdcTurn turn;
     const uint32_t clk_bits = ddc_clock_bits(bsc.rd32(kBscRegCtl));
     for (unsigned n = 2u; n < count; ++n) {
         uint8_t *const block = full + n * ::edid::block_size;
@@ -1102,6 +1113,7 @@ bool aspect_consistent(uint32_t aw, uint32_t ah, uint32_t bw, uint32_t bh) noexc
             const auto acquire = [&](uint32_t selected, uint8_t *destination) noexcept -> record_pair::acquisition {
                 ++pass;
                 mem_zero(destination, 256u);
+                DdcTurn turn;
                 uint32_t last_st = 0u;
                 const bool rd_ok = bsc_ddc_read_block(bsc[selected], 0u, destination, clk_bits, &last_st);
                 if (!rd_ok || !edid_block0_header_ok(destination)) {
@@ -1191,9 +1203,24 @@ bool read_ddc_edid_on_port(uint32_t port, uint8_t out_edid[256], uint32_t *out_l
 bool scdc_write(uint32_t port, uint8_t reg, uint8_t val) noexcept {
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return false;
+    DdcTurn turn;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
     const uint32_t clk_bits = ddc_clock_bits(init_ctl);
     return monitor_controller::write(bsc, reg, val, clk_bits, now_usec, udelay);
+}
+
+bool ddc_ci_send(uint32_t port, const uint8_t *bytes, uint32_t count) noexcept {
+    MmioRegion bsc{};
+    if (!ddc_region(port, bsc)) return false;
+    DdcTurn turn;
+    return monitor_controller::send(bsc, kDdcCiAddress, bytes, count, ddc_clock_bits(bsc.rd32(kBscRegCtl)), now_usec, udelay);
+}
+
+bool ddc_ci_receive(uint32_t port, uint8_t *out, uint32_t count) noexcept {
+    MmioRegion bsc{};
+    if (!ddc_region(port, bsc)) return false;
+    DdcTurn turn;
+    return monitor_controller::receive(bsc, kDdcCiAddress, out, count, ddc_clock_bits(bsc.rd32(kBscRegCtl)), now_usec, udelay);
 }
 
 void compute_cvt_rb_timing(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &out) noexcept {
@@ -1206,6 +1233,7 @@ DdcProbe probe_ddc(uint32_t port, uint8_t out_head[32], uint32_t *out_st) noexce
     mem_zero(out_head, 32u);
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return DdcProbe::kUnavailable;
+    DdcTurn turn;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
     const uint32_t clk_bits = ddc_clock_bits(init_ctl);
     if (!monitor_controller::read(bsc, 0u, out_head, clk_bits, out_st, now_usec, udelay)) {
