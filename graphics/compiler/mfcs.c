@@ -5328,7 +5328,7 @@ rp_flip_point_coord(nir_builder *b, nir_intrinsic_instr *in, void *data)
 #define RP_ARENA_SIZE (256u << 10)
 #define RP_NUM_SMP (MFCS_MAX_SAMPLERS + MF_AIR_MAX_INLINE_SAMPLERS)
 #define RP_ZERO_BYTES (16u << 10)
-#define RP_MAX_SHADOWS 32
+#define RP_MAX_SHADOWS MF_MAX_JOB_BOS
 
 static enum mf_format
 rp_rt_format(uint32_t mtl, bool *ok)
@@ -7823,9 +7823,25 @@ rp_bo_give_locked(struct mf_bo *bo)
  * across passes and frames with 0 TFU copies and 0 dc civac on cache hit.
  * Always called with g_lock held.
  * ------------------------------------------------------------------------ */
-/* Keep enough shadows for reuse across WindowServer frames. Eviction forces another TFU copy. */
-#define RP_SHADOW_CACHE_MAX       64u
-#define RP_SHADOW_CACHE_MAX_BYTES (128u * 1024u * 1024u)
+/* Keep the copies of everything a frame samples. Below that, the least recently used rule evicts each one right before
+ * its next use, and every frame copies every texture again. A game samples hundreds of them. */
+#define RP_SHADOW_CACHE_MAX       1024u
+
+/* A sixteenth of the memory, from 128 MB to 512 MB, because all apps share the 4 GB of addresses V3D has. A copy goes
+ * with its texture, so apps with few textures stay small. */
+static uint64_t
+shadow_cache_max_bytes(void)
+{
+   static uint64_t bytes;
+   if (!bytes) {
+      uint64_t memory = 0;
+      size_t len = sizeof(memory);
+      if (sysctlbyname("hw.memsize", &memory, &len, NULL, 0) != 0)
+         memory = 0;
+      bytes = CLAMP(memory / 16u, 128ull << 20, 512ull << 20);
+   }
+   return bytes;
+}
 
 struct shadow_cache_ent {
    uint32_t handle, offset, width, height, pitch, surface_id;
@@ -7967,7 +7983,7 @@ shadow_cache_evict_for_locked(uint32_t need_bytes, uint32_t handle, uint32_t off
          i++;
    }
    while (g_shadow_cache_n >= RP_SHADOW_CACHE_MAX ||
-          (g_shadow_cache_n > 0 && g_shadow_cache_bytes + need_bytes > RP_SHADOW_CACHE_MAX_BYTES)) {
+          (g_shadow_cache_n > 0 && g_shadow_cache_bytes + need_bytes > shadow_cache_max_bytes())) {
       uint32_t victim = RP_SHADOW_CACHE_MAX;
       uint64_t best_lru = ~0ull;
       for (uint32_t i = 0; i < g_shadow_cache_n; i++) {
@@ -8115,7 +8131,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
       return 0;
    }
    const uint32_t need = mipped ? mt.size : mf_surface_uif_size_fmt(bt->width, bt->height, mf);
-   const bool cacheable = bt->gen != 0 && need <= RP_SHADOW_CACHE_MAX_BYTES / 2u;
+   const bool cacheable = bt->gen != 0 && need <= shadow_cache_max_bytes() / 2u;
    if (cacheable)
       shadow_cache_evict_for_locked(need, bt->handle, bt->offset);
 
@@ -8148,7 +8164,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
    }
 
    if (cacheable && g_shadow_cache_n < RP_SHADOW_CACHE_MAX &&
-       g_shadow_cache_bytes + dst_bo->size <= RP_SHADOW_CACHE_MAX_BYTES) {
+       g_shadow_cache_bytes + dst_bo->size <= shadow_cache_max_bytes()) {
       struct shadow_cache_ent *ent = calloc(1, sizeof(*ent));
       if (ent) {
          ent->handle = bt->handle;
@@ -9488,7 +9504,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
                                   bt->gpu_clean != 0, true, bt->owned_bo);
    if (src && bt->surface_id) src->surface_id = bt->surface_id;
    const uint32_t need = mipped ? mt.size : mf_surface_uif_size_fmt(bt->width, bt->height, mf);
-   const bool cacheable = bt->gen != 0 && need <= RP_SHADOW_CACHE_MAX_BYTES / 2u;
+   const bool cacheable = bt->gen != 0 && need <= shadow_cache_max_bytes() / 2u;
    if (cacheable)
       shadow_cache_evict_for_locked(need, bt->handle, bt->offset);
    struct mf_bo *dst = src ? rp_bo_take_locked(need, false, "mfrp_tex") : NULL;
@@ -9520,7 +9536,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
    }
    sh->needs_copy = true;
    if (cacheable && g_shadow_cache_n < RP_SHADOW_CACHE_MAX &&
-       g_shadow_cache_bytes + dst->size <= RP_SHADOW_CACHE_MAX_BYTES) {
+       g_shadow_cache_bytes + dst->size <= shadow_cache_max_bytes()) {
       struct shadow_cache_ent *ent = calloc(1, sizeof(*ent));
       if (ent) {
          ent->handle = bt->handle;
