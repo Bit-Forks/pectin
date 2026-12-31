@@ -131,6 +131,19 @@ int main(void)
    }
    mfrp_pipeline_destroy(p);
    puts("PASS visibility results: counted draws, 0 without draws, other bytes unchanged");
+   for (unsigned step = 0; step < 2; ++step) {
+      d.layout[0].step_function = d.layout[0].step_rate = step;
+      st.pipeline = p = mfrp_pipeline_create(&d, err, sizeof(err));
+      ps = p ? mfrp_pass_begin(&pd, err, sizeof(err)) : NULL;
+      st.visibility = 0;
+      if (!ps || !mfrp_draw(ps, &st, &draw, err, sizeof(err)) || mfrp_debug_last_vb_stride() != step * 20) {
+         fprintf(stderr, "vertex step function %u failed: %s\n", step, err);
+         return 1;
+      }
+      rp_pass_free_locked(ps);
+      mfrp_pipeline_destroy(p);
+   }
+   puts("PASS a constant vertex attribute reads one element for all vertices");
    d.vs_name = "packed_vertex";
    d.fs_name = "depth_fragment";
    d.depth_format = 252;

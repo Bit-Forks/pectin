@@ -6016,10 +6016,6 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
             snprintf(err, err_size, "vertex attribute %u: format %u is not supported", loc, a->format);
             return false;
          }
-         if (d->layout[a->buffer].step_function == 0) {
-            snprintf(err, err_size, "vertex attribute %u: constant step function is not supported", loc);
-            return false;
-         }
          const unsigned n = p->nattrs++;
          p->attr_loc[n] = (uint8_t)loc;
          /* The integer formats can feed either integer or floating-point shader inputs.
@@ -10087,6 +10083,9 @@ rp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfr
             }
             /* Resolve dynamic strides from the binding before emitting the attribute record. */
             vb->stride = p->layout[bi].stride == MFRP_STRIDE_DYNAMIC ? bb->attr_stride : p->layout[bi].stride;
+            /* Constant: every vertex reads the first element. OpenGL on Metal uses it for attributes without an array. */
+            if (p->layout[bi].step_function == 0)
+               vb->stride = 0;
             if (s == 0)
                g_last_vb_stride = vb->stride;
          }
