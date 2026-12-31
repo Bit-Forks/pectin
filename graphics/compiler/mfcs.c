@@ -2114,6 +2114,14 @@ tmu_round_subtexel(nir_builder *b, nir_tex_instr *t, const struct sampler_key *s
    nir_src_rewrite(&t->src[ci].src, nir_vec(b, c, coord->num_components));
 }
 
+/* Cube maps a fragment function samples. The copies kernels sample have one image, and gradients would need lowering. */
+static bool
+tmu_cube(const nir_shader *s, const nir_tex_instr *t)
+{
+   return s->info.stage == MESA_SHADER_FRAGMENT && t->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+          (t->op == nir_texop_tex || t->op == nir_texop_txb || t->op == nir_texop_txl);
+}
+
 /* Hand a texture read to the TMU: assign the combined unit, scale pixel
  * coordinates of unnormalised samplers. false = use the memory path. */
 static bool
@@ -2126,7 +2134,8 @@ rp_tmu_try(nir_builder *b, struct lower_ctx *lc, nir_tex_instr *t, const struct 
    bool is32;
    if (!tmu_format(f, &mf, sw, &is32))
       return false;
-   if (t->is_array || t->is_shadow || t->sampler_dim != GLSL_SAMPLER_DIM_2D || t->dest_type != nir_type_float32)
+   const bool cube = tmu_cube(b->shader, t);
+   if (t->is_array || t->is_shadow || (t->sampler_dim != GLSL_SAMPLER_DIM_2D && !cube) || t->dest_type != nir_type_float32)
       return false;
    const bool sampled = t->op == nir_texop_tex || t->op == nir_texop_txb || t->op == nir_texop_txl ||
                         t->op == nir_texop_txd;
@@ -2164,7 +2173,14 @@ rp_tmu_try(nir_builder *b, struct lower_ctx *lc, nir_tex_instr *t, const struct 
       record_fetch(lc->fetches, slot, fetches_base_level(t));
    if (is32)
       *lc->tex32 |= 1u << u;
-   if (sampled && !s->normalized) {
+   if (cube) {
+      /* The TMU wants the major axis to be 1 or -1, as nir_normalize_cubemap_coords() leaves it. */
+      const int ci = nir_tex_instr_src_index(t, nir_tex_src_coord);
+      nir_def *r = nir_trim_vector(b, t->src[ci].src.ssa, 3), *a = nir_fabs(b, r);
+      nir_def *major = nir_fmax(b, nir_channel(b, a, 0), nir_fmax(b, nir_channel(b, a, 1), nir_channel(b, a, 2)));
+      nir_src_rewrite(&t->src[ci].src, nir_fdiv(b, r, major));
+      t->coord_components = 3;
+   } else if (sampled && !s->normalized) {
       /* Pixel coordinates go to the TMU as they are: a RECT lookup, for which Mesa's V3D
        * compiler sets "unnormalized coordinates" in TMU config parameter 1. Dividing them by
        * the size instead (as before) made coordinate / size * size land just below integer
@@ -2188,7 +2204,7 @@ rp_tmu_try(nir_builder *b, struct lower_ctx *lc, nir_tex_instr *t, const struct 
       t->backend_flags = u;
    if (sampled)
       tmu_quantise_lod(b, t, s);
-   if (sampled && s->min_linear && s->mag_linear)
+   if (sampled && !cube && s->min_linear && s->mag_linear)
       tmu_round_subtexel(b, t, s);
    return true;
 }
@@ -5666,7 +5682,7 @@ rp_scan_tmu(nir_shader *s, unsigned units, uint32_t *tex_ok, uint32_t *smp_ok, u
             if (t->op == nir_texop_txs)
                continue;   /* size queries read the parameter block */
             const bool ok = (sampled || t->op == nir_texop_txf) && !t->is_array && !t->is_shadow &&
-                            t->sampler_dim == GLSL_SAMPLER_DIM_2D && t->dest_type == nir_type_float32 &&
+                            (t->sampler_dim == GLSL_SAMPLER_DIM_2D || tmu_cube(s, t)) && t->dest_type == nir_type_float32 &&
                             nir_tex_instr_src_index(t, nir_tex_src_offset) < 0 &&
                             nir_tex_instr_src_index(t, nir_tex_src_min_lod) < 0;
             if (!ok) {
@@ -7612,7 +7628,7 @@ struct mfrp_pass {
       uint32_t handle, offset, pitch, width, height, mtl;
       struct mf_surface src, dst;
       /* a mipmapped texture: its raster levels (src) go into the mip chain 'mt' (dst level 0) */
-      uint32_t levels;
+      uint32_t levels, faces;
       uint32_t level_offset[MFCS_MAX_LEVELS], level_pitch[MFCS_MAX_LEVELS];
       struct mf_miptree mt;
       struct shadow_cache_ent *cache_ent;
@@ -7845,6 +7861,7 @@ shadow_cache_max_bytes(void)
 
 struct shadow_cache_ent {
    uint32_t handle, offset, width, height, pitch, surface_id;
+   uint32_t faces;
    enum mf_format format;
    uint32_t levels;
    uint32_t level_offset[MFCS_MAX_LEVELS], level_pitch[MFCS_MAX_LEVELS];
@@ -7916,12 +7933,19 @@ shadow_cache_invalidate_locked(uint32_t handle, uint32_t sid)
    }
 }
 
+/* Images of a tiled copy: a cube map has 6, one mip chain each. */
+static uint32_t
+shadow_faces(const struct mfcs_texture *bt)
+{
+   return bt->kind == MFCS_TEX_CUBE ? 6u : 1u;
+}
+
 static bool
 shadow_cache_matches(const struct shadow_cache_ent *ent, const struct mfcs_texture *bt, enum mf_format mf,
                      uint32_t lvls)
 {
    if (ent->handle != bt->handle || ent->offset != bt->offset || ent->width != bt->width ||
-       ent->height != bt->height || ent->pitch != bt->pitch || ent->format != mf ||
+       ent->height != bt->height || ent->pitch != bt->pitch || ent->format != mf || ent->faces != shadow_faces(bt) ||
        (lvls != 1 && ent->levels != lvls) || ent->gen != bt->gen)
       return false;
    for (uint32_t l = 1; l < lvls; l++)
@@ -8030,7 +8054,8 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
                     levels, (unsigned)src_l0->bo->no_sync);
    const uint64_t t0 = mf_perf_now_ns();
    struct mf_submit_tfu tfu;
-   if (levels > 1) {
+   const uint32_t faces = dst_l0->layer_stride ? 6 : 1;
+   if (levels > 1 || faces > 1) {
       /* Sync the source raster BO once before the mip loop instead of
        * re-syncing on every level (dst is an unmapped UIF shadow with no_sync=true). */
       if (!src_l0->bo->no_sync && g_dev.ops->bo_sync &&
@@ -8039,23 +8064,23 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
          mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
          return 0;
       }
-      for (uint32_t l = 0; l < levels; l++) {
+      const uint32_t side = mf_format_block(dst_l0->format).height;
+      for (uint32_t i = 0; i < levels * faces; i++) {
+         const uint32_t l = i % levels, face = i / levels;
          if (!(copy_mask & (1u << l)))
             continue;
          struct mf_surface src, dst;
-         mf_surface_init_miptree_level(&dst, dst_l0->bo, 0, mt, l, dst_l0->format);
-         mf_surface_init_raster(&src, src_l0->bo, level_offset[l], dst.width, dst.height, level_pitch[l],
+         mf_surface_init_miptree_level(&dst, dst_l0->bo, face * dst_l0->layer_stride, mt, l, dst_l0->format);
+         const uint32_t image = level_pitch[l] * ((dst.height + side - 1) / side);
+         mf_surface_init_raster(&src, src_l0->bo, level_offset[l] + face * image, dst.width, dst.height, level_pitch[l],
                                 src_l0->format);
-         if (!mf_tfu_raster_to_uif(&g_dev, &src, &dst, &tfu)) {
-            snprintf(err, err_size, "mip level %u copy for sampling failed (%ux%u, format %u)", l, dst.width,
-                     dst.height, mtl);
-            mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
-            return 0;
-         }
-         if (tfu.bo_handles[1])
+         bool ok = mf_tfu_raster_to_uif(&g_dev, &src, &dst, &tfu);
+         if (ok && tfu.bo_handles[1])
             tfu.bo_pre_nosync_mask |= (1u << 1);
-         if (receipts ? !(receipts[l] = mf_iokit_submit_tfu_async(g_kio_used, &tfu))
-                      : !g_dev.ops->submit_tfu(g_dev.backend, &tfu)) {
+         if (ok)
+            ok = receipts ? (receipts[l] = mf_iokit_submit_tfu_async(g_kio_used, &tfu)) != 0
+                          : g_dev.ops->submit_tfu(g_dev.backend, &tfu);
+         if (!ok) {
             snprintf(err, err_size, "mip level %u copy for sampling failed (%ux%u, format %u)", l, dst.width,
                      dst.height, mtl);
             mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
@@ -8175,6 +8200,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
          ent->pitch = bt->pitch;
          ent->format = mf;
          ent->levels = lvls;
+         ent->faces = 1;
          ent->gen = bt->gen;
          for (uint32_t l = 0; l < lvls; l++) {
             ent->level_offset[l] = loff[l];
@@ -8905,8 +8931,9 @@ rp_copy_shadows(struct mfrp_pass *ps, char *err, size_t err_size)
                break;
             }
       }
-      /* A queued copy runs after the jobs submitted before it. A direct one, and a sync by the CPU, wait. */
-      const bool queued = rp_queues(ps) && sh->dst.bo->no_sync;
+      /* A queued copy runs after the jobs submitted before it. A direct one, and a sync by the CPU, wait. Only one
+       * receipt is kept for a level, so the faces of a cube map are copied directly. */
+      const bool queued = rp_queues(ps) && sh->dst.bo->no_sync && !sh->dst.layer_stride;
       if (!queued || !sh->src.bo->no_sync)
          rp_wait_storage_locked(sh->handle, sh->src.bo->offset, sh->src.bo->shared_read, sh->src.bo->surface_id);
       const uint32_t dirty = sh->cache_ent ? shadow_dirty_for_view(sh->cache_ent, sh->levels) : 0;
@@ -8936,7 +8963,8 @@ rp_new_shadow_bos(const struct mfrp_pass *ps, const struct mfrp_draw_state *st, 
       for (uint32_t i = 0; i < ps->nshadow && !have; i++) {
          const struct rp_shadow *sh = &ps->shadow[i];
          have = sh->handle == bt->handle && sh->offset == bt->offset && sh->pitch == bt->pitch &&
-                sh->width == bt->width && sh->height == bt->height && sh->levels == (bt->levels > 1 ? bt->levels : 1);
+                sh->width == bt->width && sh->height == bt->height && sh->levels == (bt->levels > 1 ? bt->levels : 1) &&
+                sh->faces == shadow_faces(bt);
       }
       n += !have;
    }
@@ -9433,12 +9461,12 @@ rp_bind_stage(struct mfrp_pass *ps, const struct mfrp_pipeline *p, const struct 
 static const struct mf_surface *
 rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf, char *err, size_t err_size)
 {
-   const uint32_t lvls = bt->levels > 1 ? bt->levels : 1;
+   const uint32_t lvls = bt->levels > 1 ? bt->levels : 1, faces = shadow_faces(bt);
    for (uint32_t i = 0; i < ps->nshadow; i++) {
       const struct rp_shadow *sh = &ps->shadow[i];
       if (sh->handle == bt->handle && sh->offset == bt->offset && sh->pitch == bt->pitch &&
           sh->width == bt->width && sh->height == bt->height && sh->dst.format == mf &&
-          sh->levels == lvls)
+          sh->levels == lvls && sh->faces == faces)
          return &sh->dst;
    }
    if (ps->nshadow >= RP_MAX_SHADOWS) {
@@ -9474,6 +9502,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
             sh->height = bt->height;
             sh->mtl = bt->pixel_format;
             sh->levels = lvls;
+            sh->faces = faces;
             sh->dst = ent->dst;
             sh->dst.levels = lvls;
             sh->cache_ent = ent;
@@ -9495,7 +9524,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
    mf_perf_record_shadow_miss();
 
    struct mf_miptree mt;
-   const bool mipped = lvls > 1;
+   const bool mipped = lvls > 1 || faces > 1;
    if (mipped && (lvls > MFCS_MAX_LEVELS || !mf_miptree_layout(&mt, bt->width, bt->height, mf, lvls))) {
       snprintf(err, err_size, "%ux%u texture with %u mip levels", bt->width, bt->height, lvls);
       return NULL;
@@ -9503,7 +9532,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
    struct mf_bo *src = rp_wrap_ex(ps, bt->handle, bt->va, tex_byte_span(bt),
                                   bt->gpu_clean != 0, true, bt->owned_bo);
    if (src && bt->surface_id) src->surface_id = bt->surface_id;
-   const uint32_t need = mipped ? mt.size : mf_surface_uif_size_fmt(bt->width, bt->height, mf);
+   const uint32_t need = faces > 1 ? mt.layer_stride * faces : mipped ? mt.size : mf_surface_uif_size_fmt(bt->width, bt->height, mf);
    const bool cacheable = bt->gen != 0 && need <= shadow_cache_max_bytes() / 2u;
    if (cacheable)
       shadow_cache_evict_for_locked(need, bt->handle, bt->offset);
@@ -9522,6 +9551,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
    sh->mtl = bt->pixel_format;
    mf_surface_init_raster(&sh->src, src, bt->offset, bt->width, bt->height, bt->pitch, mf);
    sh->levels = lvls;
+   sh->faces = faces;
    sh->level_offset[0] = bt->offset;
    sh->level_pitch[0] = bt->pitch;
    if (mipped) {
@@ -9531,6 +9561,8 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
          sh->level_pitch[l] = bt->level_pitch[l];
       }
       mf_surface_init_miptree_level(&sh->dst, dst, 0, &mt, 0, mf);
+      if (faces > 1)
+         sh->dst.layer_stride = mt.layer_stride;
    } else {
       mf_surface_init_uif(&sh->dst, dst, 0, bt->width, bt->height, mf);
    }
@@ -9547,6 +9579,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
          ent->pitch = bt->pitch;
          ent->format = mf;
          ent->levels = lvls;
+         ent->faces = faces;
          ent->gen = bt->gen;
          for (uint32_t l = 0; l < lvls; l++) {
             ent->level_offset[l] = sh->level_offset[l];

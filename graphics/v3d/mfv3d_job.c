@@ -605,6 +605,7 @@ mf_miptree_layout(struct mf_miptree *mt, uint32_t width, uint32_t height, enum m
    for (uint32_t i = 0; i < levels; i++)
       mt->slice[i].offset += shift;
    mt->size = offset + shift;
+   mt->layer_stride = ALIGN_U(mt->size, 64u);
    return true;
 }
 
@@ -1249,7 +1250,8 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       case MF_FORMAT_D16:      tex.texture_type = TEXTURE_DATA_FORMAT_DEPTH_COMP16; break;
       default:                 tex.texture_type = other_texture_type(s->format); break;
       }
-      tex.image_depth = 1;
+      tex.image_depth = s->layer_stride ? 6 : 1;
+      tex.array_stride_64_byte_aligned = s->layer_stride / 64;
       tex.image_width = s->width;
       tex.image_height = s->height;
       tex.texture_base_pointer = mf_addr(s->bo, s->offset);

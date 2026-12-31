@@ -455,6 +455,7 @@ struct mf_surface {
    enum mf_format format;
    uint32_t levels;               /* mip levels the TMU may sample (0 or 1: level 0 only); the
                                    * smaller levels sit below level 0 as mf_miptree_layout puts them */
+   uint32_t layer_stride;         /* a cube map: bytes from one of its 6 faces to the next, else 0 */
 };
 
 /* A sampled mip chain laid out as the TMU walks it from level 0 (v3dv_image.c:
@@ -463,6 +464,7 @@ struct mf_surface {
 #define MF_MAX_LEVELS 15
 struct mf_miptree {
    uint32_t levels, size;
+   uint32_t layer_stride;         /* bytes from one chain to the next in a cube map (its cube_map_stride) */
    struct {
       uint32_t offset, width, height;
       uint32_t stride;            /* bytes per row of the padded level */

@@ -86,6 +86,14 @@ define <4 x float> @buffers_vertex(<4 x float> %a0, <4 x float> %a1, <4 x float>
   ret <4 x float> %s16
 }
 
+; A cube map with a level: V3D's texture unit reads it, not memory.
+declare { <4 x float>, i8 } @air.sample_texture_cube.v4f32(ptr addrspace(1), ptr addrspace(2), <3 x float>, i1, float, float, i32)
+define <4 x float> @cube_fragment(ptr addrspace(1) %t, ptr addrspace(2) %s) {
+  %r = call { <4 x float>, i8 } @air.sample_texture_cube.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <3 x float> <float 0.5, float -2.0, float 1.0>, i1 true, float 1.0, float 0.0, i32 0)
+  %c = extractvalue { <4 x float>, i8 } %r, 0
+  ret <4 x float> %c
+}
+
 !air.vertex = !{!0, !11, !23}
 !0 = !{ptr @clip_vertex, !1, !4}
 !1 = !{!2, !3}
@@ -95,7 +103,7 @@ define <4 x float> @buffers_vertex(<4 x float> %a0, <4 x float> %a1, <4 x float>
 !5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4"}
 !6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"ushort2"}
 ; Libraries can list hundreds of functions of one stage. Look past the 64th.
-!air.fragment = !{!7, !15, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !19, !22}
+!air.fragment = !{!7, !15, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !19, !22, !42}
 !7 = !{ptr @clip_fragment, !8, !10}
 !8 = !{!9}
 !9 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
@@ -131,3 +139,7 @@ define <4 x float> @buffers_vertex(<4 x float> %a0, <4 x float> %a1, <4 x float>
 !39 = !{i32 14, !"air.vertex_input", !"air.location_index", i32 14, i32 1, !"air.arg_type_name", !"float4"}
 !40 = !{i32 15, !"air.vertex_input", !"air.location_index", i32 15, i32 1, !"air.arg_type_name", !"float4"}
 !41 = !{i32 16, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture_buffer<float, read>"}
+!42 = !{ptr @cube_fragment, !8, !43}
+!43 = !{!44, !45}
+!44 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube<float, sample>"}
+!45 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}
