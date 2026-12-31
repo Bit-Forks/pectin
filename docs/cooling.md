@@ -38,7 +38,7 @@ ioreg -r -k Pi5FanRoute -l -w0 -d 1 | grep -E 'Pi5Fan|Pi5SoCTemperature'
 
 Mac apps such as Stats show and set the fan speed. They offer control only between a lowest and a highest speed. Neither the connector nor the device tree names them, and fans differ. So pectin **measures both at every start**: a few seconds at full speed, then a few at the slowest step of the curve.
 
-One privileged application at a time can set a speed in that range. Lower and higher requests get the nearest speed in it. Zero turns the fan off. Automatic mode in the app means the curve from `config.txt`. The fan also returns to it when the app quits or crashes.
+Privileged applications can set a speed in that range. Lower and higher requests get the nearest speed in it. Zero turns the fan off. Automatic mode in the app means the curve from `config.txt`. Stats returns to it when it quits. As on a Mac, a speed stays set until an app selects automatic mode or the Pi restarts, even if the app that set it crashes.
 
 **An app can choose less cooling than the curve, but it can't overheat the board.** From 76 °C the fan turns whatever the app says, and it reaches full speed by 82 °C. There manual control ends and the curve takes over again. With a slow fan the board gets warmer under load, and it slows its clocks when it gets too hot.
 
@@ -64,7 +64,7 @@ The [SMC interface](../drivers/sensors/smc_keys.hpp) provides the fan keys of a 
 | `F0md` | `ui8` | 0 for automatic, 1 for manual. Read-only until manual control is available. |
 | `F0Tg` | `flt` | Requested RPM, or zero without a request. Present once the range is measured. |
 
-Key names are case-sensitive. RPM values use four-byte little-endian floats. A client must select manual mode and request its target on the same connection.
+Key names are case-sensitive. RPM values use four-byte little-endian floats. Manual mode comes first, then the target.
 
 ## Faults and validation
 

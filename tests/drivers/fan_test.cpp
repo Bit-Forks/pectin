@@ -95,15 +95,14 @@ static void measurement(const Config &c) {
 // The calls that Stats makes, in its order.
 static void stats(const Config &c) {
     Fan fan{};
-    int helper, other;
-    auto mode = [&](unsigned m){ return fan.ctrl.request(&helper,true,m,true); };
-    auto speed = [&](unsigned rpm){ return fan.ctrl.request(&helper,false,rpm,true); };
+    auto mode = [&](unsigned m){ return fan.ctrl.request(true,m,true); };
+    auto speed = [&](unsigned rpm){ return fan.ctrl.request(false,rpm,true); };
     assert(mode(1) == Result::Unavailable);
     fan.run(c,45000,20);
     const auto low = fan.ctrl.state.min_rpm, high = fan.ctrl.state.max_rpm;
-    assert(fan.ctrl.request(&helper,true,1,false) == Result::Denied);
+    assert(fan.ctrl.request(true,1,false) == Result::Denied);
     assert(mode(2) == Result::Invalid && speed(4300) == Result::Denied);
-    assert(mode(1) == Result::Success && fan.ctrl.request(&other,true,1,true) == Result::Busy);
+    assert(mode(1) == Result::Success);
     for (unsigned rpm : {4000u,5500u,3600u,high,low}) {
         assert(speed(rpm) == Result::Success);
         fan.run(c,45000,16);
@@ -130,16 +129,6 @@ static void stats(const Config &c) {
     assert(!fan.ctrl.state.manual && !fan.ctrl.state.requested_rpm);
     fan.run(c,62000,10);
     assert(fan.ctrl.state.duty == 125);
-
-    // Quitting closes the helper's connection.
-    assert(mode(1) == Result::Success && speed(high) == Result::Success);
-    fan.run(c,62000,3);
-    assert(fan.ctrl.state.duty == 255);
-    fan.ctrl.release(&other);
-    assert(fan.ctrl.state.manual);
-    fan.ctrl.release(&helper);
-    fan.run(c,62000,3);
-    assert(!fan.ctrl.state.manual && fan.ctrl.state.duty == 125);
 
     // Too hot: full speed and automatic control.
     assert(mode(1) == Result::Success && speed(low) == Result::Success);

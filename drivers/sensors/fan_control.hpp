@@ -82,14 +82,11 @@ struct Controller {
     Range range{};
     Measurement measurement{};
     Condition condition{};
-    void *owner{};
     Point lower{}, upper{};
     uint32_t floor{}, boost{}, missed{}, zero_ticks{}, stable{};
-    bool hot{}, chosen{}; // chosen: the owner has set a speed, which can be zero
+    bool hot{}, chosen{}; // chosen: an app has set a speed, which can be zero
 
-    void release(void *client) noexcept {
-        if (owner != client) return;
-        owner = nullptr;
+    void automatic() noexcept {
         state.manual = chosen = false;
         state.requested_rpm = boost = 0;
     }
@@ -103,22 +100,21 @@ struct Controller {
         return duty <= a.duty ? a.duty + 1 : duty >= b.duty ? b.duty - 1 : duty;
     }
 
-    Result request(void *client, bool mode, uint32_t value, bool privileged) noexcept {
-        if (!client || !privileged) return Result::Denied;
-        if (owner && owner != client) return Result::Busy;
+    // As on a Mac, a request outlives the connection it came on. Stats opens a new one for every request.
+    Result request(bool mode, uint32_t value, bool privileged) noexcept {
+        if (!privileged) return Result::Denied;
         if (mode && !value) {
-            release(client);
+            automatic();
             return Result::Success;
         }
         // Stats clears the speed after it returns the fan to automatic control.
-        if (!mode && !value && !owner) return Result::Success;
+        if (!mode && !value && !state.manual) return Result::Success;
         if (!state.controllable) return Result::Unavailable;
         if (mode) {
             if (value != 1) return Result::Invalid;
-            owner = client;
             state.manual = true;
         } else {
-            if (client != owner) return Result::Denied;
+            if (!state.manual) return Result::Denied;
             if (value == UINT32_MAX) return Result::Invalid;
             if (value && value < range.low.rpm) value = range.low.rpm;
             if (value > range.high.rpm) value = range.high.rpm;
@@ -136,7 +132,7 @@ struct Controller {
     }
 
     void emergency(Condition reason) noexcept {
-        release(owner);
+        automatic();
         state.controllable = false;
         condition = reason;
         state.duty = 255;

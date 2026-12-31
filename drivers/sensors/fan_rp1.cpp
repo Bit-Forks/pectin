@@ -246,15 +246,10 @@ void query_telemetry(Telemetry &out) noexcept {
     out = g_fan.control.state;
 }
 
-Result request(void *client, bool mode, uint32_t value) noexcept {
+Result request(bool mode, uint32_t value) noexcept {
     platform::ScopedIoLock guard(g_fan.lock);
     if (!g_fan.pwm_ok) return Result::Unavailable;
-    return g_fan.control.request(client,mode,value,kpi_kauth_getuid() == 0);
-}
-
-void release(void *client) noexcept {
-    platform::ScopedIoLock guard(g_fan.lock);
-    g_fan.control.release(client);
+    return g_fan.control.request(mode,value,kpi_kauth_getuid() == 0);
 }
 
 } // namespace pectin::fan

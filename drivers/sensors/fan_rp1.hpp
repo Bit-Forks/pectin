@@ -10,11 +10,10 @@ struct Telemetry {
     bool measured; // the fan has reported its speed
 };
 
-enum class Result { Success, Busy, Invalid, Unavailable, Denied };
+enum class Result { Success, Invalid, Unavailable, Denied };
 
 bool init() noexcept;
 void query_telemetry(Telemetry &out) noexcept;
-Result request(void *client, bool mode, uint32_t value) noexcept;
-void release(void *client) noexcept;
+Result request(bool mode, uint32_t value) noexcept;
 
 } // namespace pectin::fan

@@ -265,7 +265,6 @@ IOReturn smc_unsupported_stub(void *) noexcept { return kIOReturnUnsupported; }
 const OSMetaClass *uc_getMetaClass(const void *) noexcept { return g->uc_meta.as_meta(); }
 
 void uc_dtor_d1(void *self) noexcept {
-    fan::release(self);
     if (g && g->uc_base_dtor) g->uc_base_dtor(self);
 }
 
@@ -275,15 +274,13 @@ void uc_dtor_d0(void *self) noexcept {
 }
 
 IOReturn uc_clientClose(void *self) noexcept {
-    fan::release(self);
     kpi_IOService_terminate(static_cast<IOService *>(self), 0u);
     return kIOReturnSuccess;
 }
 
-IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
+IOReturn uc_externalMethod(void *, uint32_t selector, IOExternalMethodArguments *args,
                            IOExternalMethodDispatch *, OSObject *, void *) noexcept {
     if (!args) return kIOReturnBadArgument;
-    if (selector == kSmcSelClose) fan::release(self);
     if (selector == kSmcSelOpen || selector == kSmcSelClose) return kIOReturnSuccess;
     if (selector != kSmcSelYpc) return kIOReturnUnsupported;
 
@@ -348,10 +345,9 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             if (in.key_info.data_type && in.key_info.data_type != def->data_type)
                 return kIOReturnBadArgument;
             const auto value = mode ? in.bytes[0] : target_rpm(in.bytes);
-            switch (fan::request(self,mode,value)) {
+            switch (fan::request(mode,value)) {
                 case fan::Result::Success: out.key = in.key; break;
                 case fan::Result::Denied: return kIOReturnNotPrivileged;
-                case fan::Result::Busy: return kIOReturnBusy;
                 case fan::Result::Invalid: return kIOReturnBadArgument;
                 case fan::Result::Unavailable: return kIOReturnNotReady;
             }
