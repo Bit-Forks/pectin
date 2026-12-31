@@ -32,7 +32,7 @@ On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (
 | OpenGL | Versions up to 4.1 work, as on every Mac. | Games can be slow. |
 | Safari | JavaScript and Canvas work. | Browser speed was not measured. |
 | HEVC | 4K 10-bit video plays at normal speed on the Pi 5, [decoded](../drivers/video/hevc_engine.cpp) and [rearranged](../drivers/video/isp.cpp) in hardware. | 4K at 60 pictures per second needs full screen. It skips pictures it has no time for. |
-| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. | 5.1, 7.1 and two monitors at once are untested. |
+| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. Two monitors play at the same time, each with its own output. | 5.1 and 7.1 are untested. |
 
 ### Music
 

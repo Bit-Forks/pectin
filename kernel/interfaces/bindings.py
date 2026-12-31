@@ -113,6 +113,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_vtable_IONVRAMController", "__ZTV17IONVRAMController"),
     ("kpi_IOService_terminate", "__ZN9IOService9terminateEj"),
     ("kpi_IORegistryEntry_setName", "__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane"),
+    ("kpi_IORegistryEntry_setLocation", "__ZN15IORegistryEntry11setLocationEPKcPK15IORegistryPlane"),
     ("kpi_IORegistryEntry_alloc", "__ZNK15IORegistryEntry9MetaClass5allocEv"),
     ("kpi_IORegistryEntry_init", "__ZN15IORegistryEntry4initEP12OSDictionary"),
     ("kpi_gMetaClass_IORegistryEntry", "__ZN15IORegistryEntry10gMetaClassE"),

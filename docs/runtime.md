@@ -199,7 +199,7 @@ without `-v` to check the normal progress screen.
 
 ### Sound without a monitor
 
-An HDMI output appears when a monitor that takes sound is connected, and disappears when it is unplugged. Both ports work, one at a time: with two monitors, the sound stays with the one that has it and moves to the other when that one is unplugged. For apps that need an output at all times, `snd-dummy` in `BOOT/cmdline.txt` adds one named Dummy, which plays nothing. macOS prefers a monitor over it.
+An HDMI output appears when a monitor that takes sound is connected, and disappears when it is unplugged. With two monitors, each has its own, and both can play at once. For apps that need an output at all times, `snd-dummy` in `BOOT/cmdline.txt` adds one named Dummy, which plays nothing. macOS prefers a monitor over it.
 
 As on Raspberry Pi OS, `snd-dummy` is a module in the `modules-load` list. New installations have it on, and removing it turns Dummy off. On an existing drive, add it to the list:
 

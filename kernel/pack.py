@@ -570,17 +570,18 @@ def main():
     dt.children["/device-tree/arm-io"].append(gio_intc_path)
     dt.children[gio_intc_path] = []
 
-    # BCM2712 DMA40 channel 10 (HDMI audio). Both Pi 5 DTBs specify SPI 90, level high.
-    dma10_path = "/device-tree/arm-io/dma10"
-    dt.nodes[dma10_path] = {
-        "name": Property("name", b"dma10\x00"),
-        "compatible": Property("compatible", b"brcm,bcm2712-dma\x00"),
-        "reg": Property("reg", struct.pack("<QQ", 0x10600, 0x600)),
-        "interrupt-parent": Property("interrupt-parent", gic_phandle),
-        "interrupts": Property("interrupts", struct.pack("<II", 122, 1)),
-    }
-    dt.children["/device-tree/arm-io"].append(dma10_path)
-    dt.children[dma10_path] = []
+    # BCM2712 DMA40 channels 10 and 9 (sound of HDMI0 and HDMI1), with SPI 80 + channel, level high.
+    for channel in (10, 9):
+        dma_path = f"/device-tree/arm-io/dma{channel}"
+        dt.nodes[dma_path] = {
+            "name": Property("name", f"dma{channel}\0".encode()),
+            "compatible": Property("compatible", b"brcm,bcm2712-dma\x00"),
+            "reg": Property("reg", struct.pack("<QQ", 0x10600, 0x600)),
+            "interrupt-parent": Property("interrupt-parent", gic_phandle),
+            "interrupts": Property("interrupts", struct.pack("<II", 32 + 80 + channel, 1)),
+        }
+        dt.children["/device-tree/arm-io"].append(dma_path)
+        dt.children[dma_path] = []
 
     # BCM2712 HVS6 EOF L2 interrupt controller. Both Pi 5 DTBs specify SPI 97, level high.
     hvs_intc_path = "/device-tree/arm-io/hvs-intc"

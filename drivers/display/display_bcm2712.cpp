@@ -3629,10 +3629,11 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     register_dual_boot_display();
 
     attach_boot_framebuffer(prov);
-    if (g_hvs.valid()) hdmi_audio::select_port(g_primary.port, g_hvs.rd32(0) & 0xff);
+    if (g_hvs.valid()) hdmi_audio::use_display(g_hvs.rd32(0) & 0xff);
     /* Share the boot EDID before the hot-plug thread starts owning the DDC bus. */
     if (!g_primary.blocked() && g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd') {
-        hdmi_audio::capture_boot_sink(g_primary.edid_raw, g_primary.edid_len, g_primary.edid_mode.monitor_name);
+        hdmi_audio::reconnect_sink(g_primary.port, g_primary.edid_raw, g_primary.edid_len,
+                                   g_primary.edid_mode.monitor_name);
     }
     if (dual_displays_published() && g_secondary.has_edid) {
         hdmi_audio::reconnect_sink(g_secondary.port, g_secondary.edid_raw, g_secondary.edid_len,

@@ -439,6 +439,7 @@ bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits optio
 void kpi_clock_initialize_calendar(void);
 bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits options);
 void kpi_IORegistryEntry_setName(void *self, const char *name, const pectin::IORegistryPlane *plane);
+void kpi_IORegistryEntry_setLocation(void *self, const char *location, const pectin::IORegistryPlane *plane);
 pectin::IORegistryEntry *kpi_IORegistryEntry_alloc(const pectin::OSMetaClass *meta);
 bool kpi_IORegistryEntry_init(pectin::IORegistryEntry *self, pectin::OSDictionary *dict);
 extern const pectin::OSMetaClass kpi_gMetaClass_IORegistryEntry;
