@@ -56,7 +56,8 @@ def empty_addon_slot() -> bytes:
 
 
 # These go to KEXT_TAIL_VA. No function that replaces one of Apple's can be among them.
-TAIL_SOURCES = ("panic_log.cpp", "act_led.cpp", "cpu_report.cpp", "watchdog_service.cpp", "power_supply.cpp")
+TAIL_SOURCES = ("panic_log.cpp", "act_led.cpp", "cpu_report.cpp", "watchdog_service.cpp", "power_supply.cpp",
+                "hevc_bus.cpp", "hevc_irq_bus.cpp", "hevc_layout.c")
 
 SOURCES = [
     "vc_mailbox.cpp",

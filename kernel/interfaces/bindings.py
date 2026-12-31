@@ -382,6 +382,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_getPMRootDomain", "__ZN9IOService15getPMRootDomainEv"),
     ("kpi_IOPMrootDomain_publishFeature", "__ZN14IOPMrootDomain14publishFeatureEPKc"),
     ("kpi_IOPMrootDomain_registerPMSettingController", "__ZN14IOPMrootDomain27registerPMSettingControllerEPPK8OSSymbolPFiP8OSObjectS2_S5_mES5_mPS5_"),
+    ("kpi_IOPMrootDomain_claimSystemWakeEvent", "__ZN14IOPMrootDomain20claimSystemWakeEventEP9IOServicejPKcP8OSObject"),
     ("kpi_registerPrioritySleepWakeInterest", "_registerPrioritySleepWakeInterest"),
     ("kpi_OSSymbol_withCString", "__ZN8OSSymbol11withCStringEPKc"),
     ("kpi_IOService_registerPowerDriver", "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem"),
