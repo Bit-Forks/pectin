@@ -13,6 +13,7 @@
 #include "rp1.hpp"
 #include "nvram_controller.hpp"
 #include "hdmi_audio_bcm2712.hpp"
+#include "i2s_audio.hpp"
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
@@ -182,6 +183,7 @@ void finish_search(bool selected) {
     panic_log::publish();
     dummy_audio::register_device();
     hdmi_audio::register_device();
+    i2s_audio::register_device();
     cam::init();
     usb::port::start();
     usb::host::start();

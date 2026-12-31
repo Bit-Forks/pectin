@@ -63,7 +63,11 @@ def runtime(inputs, *, intel):
         "bcm2712-rpi-cm5l-cm5io.dtb": "ff79a7889a5ede71d177e09caa0b5a0665dfc552eed83a3e93fec179f398874c",
         "overlays/bcm2712d0.dtbo": "b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec",
         "overlays/dwc2.dtbo": "3e6f8e33e5749bcb2a5c7808b48123e65e88fc465d64ec16b74d50ffe5037e34",
-        "overlays/vc4-kms-dsi-generic.dtbo": "e77e9db5988705d6a08e64a4943d07d5da36d502ff1bab4840af16671719cd64"
+        "overlays/vc4-kms-dsi-generic.dtbo": "e77e9db5988705d6a08e64a4943d07d5da36d502ff1bab4840af16671719cd64",
+        "overlays/hifiberry-dac.dtbo": "a8d754ab27835a6af86bd3f38946e73a95b828fa5f1d393e6a21abcd093ec094",
+        "overlays/i2s-dac.dtbo": "4f5625af2c88472217448cdc3e04a408535a171e2d987607da02bb824832c43e",
+        "overlays/max98357a.dtbo": "b8b1dc5ae8dadd162959fc9d784ea2120a264613d035c02cc3d4d5db9286287c",
+        "overlays/googlevoicehat-soundcard.dtbo": "2e62f2fc07c000b6496cd8eb12a37157d72216d5e2bac8063f0e005341a6b891"
     }.items():
         fetch(fw / name, TREES + name, sha)
     fetch(fw / "brcmfmac43455-sdio.bin", RADIO + "cypress/cyfmac43455-sdio-standard.bin",

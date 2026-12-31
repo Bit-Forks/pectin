@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 
 
 # Paths on BOOT. The firmware applies bcm2712d0 to the other trees on boards with a D0 chip, and dwc2 when
-# config.txt turns on the USB-C port.
+# config.txt turns on the USB-C port. The rest is for displays and sound cards that config.txt names.
 DEVICE_TREES = (
     "bcm2712-rpi-5-b.dtb",
     "bcm2712d0-rpi-5-b.dtb",
@@ -17,6 +17,10 @@ DEVICE_TREES = (
     "overlays/bcm2712d0.dtbo",
     "overlays/dwc2.dtbo",
     "overlays/vc4-kms-dsi-generic.dtbo",
+    "overlays/hifiberry-dac.dtbo",
+    "overlays/i2s-dac.dtbo",
+    "overlays/max98357a.dtbo",
+    "overlays/googlevoicehat-soundcard.dtbo",
 )
 
 
