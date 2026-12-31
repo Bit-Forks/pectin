@@ -4057,6 +4057,21 @@ emit_pack(nir_builder *b, const char *name, nir_def *v)
    return NULL;
 }
 
+/* A texture read returns { texel, i8 residency }. Libraries built for older
+ * Metal versions (SDL's built-in shaders) declare the texel alone. */
+static void
+set_texel(struct ctx *c, LLVMValueRef inst, nir_def *texel)
+{
+   if (LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMStructTypeKind) {
+      set_def(c, inst, texel);
+      return;
+   }
+   struct aval *r = new_val(c, inst, AV_AGG);
+   r->m[0] = texel;
+   r->m[1] = nir_imm_intN_t(&c->b, 0, 8);
+   r->nm = 2;
+}
+
 static void
 emit_call(struct ctx *c, LLVMValueRef inst)
 {
@@ -4072,10 +4087,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = sample_tex(c, inst, name, dim, is_cmp);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
@@ -4086,10 +4098,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = gather_tex(c, inst, name, dim, is_cmp);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
@@ -4099,10 +4108,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = read_tex(c, inst, name, dim);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
