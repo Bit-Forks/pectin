@@ -4671,10 +4671,9 @@ PECTIN_RESOLVE_FALLBACK
     v->_pixelFormat = pf;
     v->_rvSwizzle = rv_swz_norm(sw);
     rv_ycc_describe(v);
-    /* The retained IOSurface owns both planes. A view of the same video
-     * image needs the chroma pitch and extent too, even for a 2D array
-     * with a single slice. A view of just the luma bytes stays single-plane. */
-    if (v->_rvYccOrder == 3 && root->_rvYccOrder == 3 && !absBase && !absSlice) {
+    /* A view of a two-plane image reads both planes, as on Apple's GPUs: the chroma of video or the
+     * alpha of RGB10A8_2P_XR10. Only an IOSurface has them, with one level and one slice. */
+    if (v->_rvYccOrder == 3 || pf == 550u || pf == 551u) {
         v->_alphaContents = root->_alphaContents;
         v->_alphaPitch = root->_alphaPitch;
         v->_alphaLen = root->_alphaLen;

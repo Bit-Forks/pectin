@@ -1,4 +1,4 @@
-// Host check: the bundle's IOSurface texture for a 2-plane Y'CbCr surface records both planes.
+// Host check: the bundle's IOSurface texture for a 2-plane surface records both planes, and so do its views.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
@@ -45,9 +45,29 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
         CHECK(*(NSUInteger *)ivp(view, "_rvCw") == cw && *(NSUInteger *)ivp(view, "_rvCh") == ch,
               "  view preserves the chroma sampling extent");
       }
-      MTLPixelFormat luma = cs[i].fcc == 'x420' ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
-      id plane = [t newTextureViewWithPixelFormat:luma];
-      CHECK(plane && !*(void **)ivp(plane, "_alphaContents"), "  luma-only view has no chroma");
+    }
+    CVPixelBufferRelease(pb);
+  }
+  // RGB10A8_2P_XR10 and its sRGB form: plane 1 is the alpha
+  for (NSUInteger pf = 550; pf <= 551; pf++) {
+    CVPixelBufferRef pb = NULL;
+    CVPixelBufferCreate(NULL, 64, 32, 'b3a8', (__bridge CFDictionaryRef)@{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} }, &pb);
+    IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)pf width:64 height:32 mipmapped:NO];
+    @autoreleasepool {
+      id t = [dev newTextureWithDescriptor:td iosurface:io plane:0];
+      void *a = t ? *(void **)ivp(t, "_alphaContents") : NULL;
+      CHECK(a && a == IOSurfaceGetBaseAddressOfPlane(io, 1), "b3a8: alpha plane = surface plane 1 (pf %lu)", (unsigned long)pf);
+      if (!a) continue;
+      NSRange one = NSMakeRange(0, 1);
+      id<MTLTexture> array = [t newTextureViewWithPixelFormat:td.pixelFormat textureType:MTLTextureType2DArray levels:one slices:one];
+      id views[] = { [array newTextureViewWithPixelFormat:td.pixelFormat textureType:MTLTextureType2D levels:one slices:one],
+                     [t newTextureViewWithPixelFormat:(MTLPixelFormat)(pf ^ 1)] };
+      for (int k = 0; k < 2; k++)
+        CHECK(views[k] && views[k] != t && *(void **)ivp(views[k], "_alphaContents") == a &&
+              *(NSUInteger *)ivp(views[k], "_alphaPitch") == IOSurfaceGetBytesPerRowOfPlane(io, 1) &&
+              *(NSUInteger *)ivp(views[k], "_alphaLen") == IOSurfaceGetBytesPerRowOfPlane(io, 1) * 32,
+              "  %s shares the alpha plane", k ? "view in the other color encoding" : "2D view of an array view");
     }
     CVPixelBufferRelease(pb);
   }
