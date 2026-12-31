@@ -230,8 +230,15 @@ void publish(IOService *resources) noexcept {
     auto *node = service.create(kpi_IOService_ctor);
     if (!node || !kpi_IOService_init(node, nullptr)) return;
     kpi_IORegistryEntry_setName(node, "AppleM2ScalerParavirtDriver", nullptr);
-    if (OSDictionary *can = kpi_OSDictionary_withCapacity(1u)) {
+    if (OSDictionary *can = kpi_OSDictionary_withCapacity(3u)) {
         kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesHDR", kpi_OSBoolean_withBoolean(true));
+        /* As on a Mac with M5. Without them QuartzCore enlarges at most 4 times, and a 4K monitor that mirrors a
+         * display of less than 960x540 gets no picture at all. */
+        if (OSObject *times = kpi_OSNumber_withNumber(8u, 32u)) {
+            kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesMaxHUpscale", times);
+            kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesMaxVUpscale", times);
+            kpi_OSObject_release(times);
+        }
         kpi_IORegistryEntry_setPropObj(node, "IOSurfaceAcceleratorCapabilitiesDict", reinterpret_cast<OSObject *>(can));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(can));
     }
