@@ -33,7 +33,8 @@ struct BootHdmiScanout {
 bool boot_hdmi_scanout(uint32_t port, BootHdmiScanout &out) noexcept;
 
 // WindowServer negotiates the display-directed hardware present path on its V3D connection.
-int32_t enable_dual_presentation(void *task, uintptr_t owner) noexcept;
+// outputs: 2, or 1 for a display without a scaler, whose pictures the client has to draw at its size (can_scale).
+int32_t enable_display_swaps(void *task, uintptr_t owner, bool can_scale, uint32_t &outputs) noexcept;
 bool owns_dual_presentation(void *task, uintptr_t owner) noexcept;
 bool owns_dual_presentation(uintptr_t owner) noexcept;
 void release_dual_presentation(uintptr_t owner) noexcept;
@@ -126,7 +127,7 @@ bool addon_view(addon_scanout &out) noexcept;
  * kBusy: there is no second buffer, WindowServer uses it, or owner is 0. */
 ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept;
 void system_sleep() noexcept;
-void system_wake() noexcept;
+void system_wake(bool rp1) noexcept;   // did RP1 come back?
 /* The EDID of the monitor on the add-on's card: see addon_slot.h. */
 void addon_monitor(const uint8_t *edid) noexcept;
 

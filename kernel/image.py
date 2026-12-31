@@ -16,6 +16,7 @@ DEVICE_TREES = (
     "bcm2712-rpi-cm5l-cm5io.dtb",
     "overlays/bcm2712d0.dtbo",
     "overlays/dwc2.dtbo",
+    "overlays/vc4-kms-dsi-generic.dtbo",
 )
 
 

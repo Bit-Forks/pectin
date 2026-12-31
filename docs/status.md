@@ -16,6 +16,8 @@ Boards with 2 GB of memory are untested. The model identifier `VirtualMac2,1` is
 
 On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (1280 × 720 HiDPI), the other at 1920 × 1080 and 120 Hz. Monitors can be connected and removed while macOS runs. Without one, the desktop is a virtual 1920 × 1080 display.
 
+[Displays on CAM/DISP](displays.md#displays-on-camdisp) (DSI) are untested.
+
 [Monitor controls](displays.md#monitor-controls) such as brightness work with BetterDisplay on the Pi 5.
 
 - Moving large windows can stutter, even at a high refresh rate.

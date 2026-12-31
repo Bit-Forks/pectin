@@ -149,7 +149,7 @@ void start_drivers() noexcept {
     sdhci::system_wake();
     if (rp1) apple_usb::system_wake();
     v3d::system_wake();
-    display::system_wake();
+    display::system_wake(rp1);
     if (rp1) eth::system_wake();
     cam::system_wake(rp1);
     hevc::service::system_wake();

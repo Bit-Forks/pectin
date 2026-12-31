@@ -40,6 +40,7 @@ Every build uses all five device trees and both overlays. For a manual build, pl
 - `bcm2712-rpi-cm5l-cm5io.dtb`
 - [`overlays/bcm2712d0.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/bcm2712d0.dtbo)
 - [`overlays/dwc2.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/dwc2.dtbo) for the [USB-C port](usb-c.md)
+- [`overlays/vc4-kms-dsi-generic.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/vc4-kms-dsi-generic.dtbo) for [displays on CAM/DISP](displays.md#displays-on-camdisp)
 
 Newer boards have the D0 revision of the BCM2712. Their firmware can load the same tree as on older boards, such as `bcm2712-rpi-5-b.dtb`, and then [applies `bcm2712d0.dtbo`](https://github.com/raspberrypi/rpi-eeprom/blob/master/firmware-2712/release-notes.md) from `BOOT/overlays/`. It corrects what differs on D0: the DMA requests of HDMI audio and SPI10, the pin controllers and the UART10 interrupt. Without the file, macOS gets the values of the older chip.
 
