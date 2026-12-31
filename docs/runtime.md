@@ -145,6 +145,15 @@ Drives prepared before Pectin kept NVRAM need the file once. Mount BOOT as descr
 python3 platform/device-tree/nvram.py /Volumes/BOOT/nvram.bin
 ```
 
+Drives prepared before About This Mac showed the Pi need the pictures once. Run this from the repository root on the Pi, then reopen About This Mac. The last command is for the signed-in account, so run it without `sudo`.
+
+```sh
+types=/System/Library/CoreServices/CoreTypes.bundle
+sudo ditto platform/PectinTypes.bundle $types/Contents/Library/PectinTypes.bundle
+sudo chown -R root:wheel $types/Contents/Library/PectinTypes.bundle
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f $types
+```
+
 ### Maintaining the boot volume
 
 macOS normally leaves the Pi’s FAT32 `BOOT` partition unmounted. It may be hidden in Finder.
