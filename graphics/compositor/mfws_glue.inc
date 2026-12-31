@@ -64,7 +64,8 @@ static int rv_gpu_fmt(NSUInteger pf, int isDst) {
  * and CPU-only textures pass cpu != NULL for staging upload in mfws.c. */
 static int rv_gpu_describe(struct mfws_surface *s, PectinV3DTexture *t, int isDst, uint32_t *why) {
     memset(s, 0, sizeof(*s));
-    if (!t || !t->_contents) { if (why) *why = 1u; return 0; }
+    /* WindowServer also has surfaces that only the GPU can reach. */
+    if (!t || (!t->_contents && !(t->_iosurface && t->_boHandle && t->_gpuVa))) { if (why) *why = 1u; return 0; }
     if (!t->_width || !t->_height || !t->_pitch || !t->_bytesLen) { if (why) *why = 3u; return 0; }
     int fmt = rv_gpu_fmt(t->_pixelFormat, isDst);
     if (fmt < 0) { if (why) *why = 4u; return 0; }
@@ -647,7 +648,7 @@ static int rv_gpu_copy_quad_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
                                float u0, float v0, float u1, float v1,
                                const float copy_rc[4], int copy_edge, int blend, const int *clip, uint64_t *seq) {
     if (!mfws_enabled() || !gDev.conn || !src || !dst || src == dst ||
-        src->_contents == dst->_contents || dst->_ioLockOpts == 1u) return 0;
+        (src->_contents && src->_contents == dst->_contents) || dst->_ioLockOpts == 1u) return 0;
     if (w <= 0 || h <= 0) return 1;
     struct mfws_draw d;
     memset(&d, 0, sizeof(d));

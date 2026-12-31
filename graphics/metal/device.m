@@ -71,6 +71,7 @@ extern kern_return_t IOServiceOpen(mach_port_t svc, mach_port_t task, uint32_t t
 extern kern_return_t IOServiceClose(mach_port_t conn);
 extern void *IOServiceMatching(const char *name);
 extern mach_port_t IOServiceGetMatchingService(mach_port_t mainPort, void *matching);
+extern kern_return_t IOObjectRelease(mach_port_t object);
 extern kern_return_t IORegistryEntryGetRegistryEntryID(mach_port_t entry, uint64_t *entryID);
 extern void *IORegistryEntryCreateCFProperty(mach_port_t entry, void *key, void *allocator, uint32_t options);
 extern uint64_t mach_absolute_time(void);
@@ -11722,6 +11723,7 @@ struct Conversion {
 static struct Conversion gConversions[2][2];   /* what each display's buffers hold, under gScanoutStagesLock */
 
 #include "renderer/tint.h"
+#include "renderer/scaler.h"
 /* ---- A still desktop during a fade ----
  * macOS changes a display's color matrix, for Night Shift every few moments, and draws nothing: on Apple hardware the
  * display applies it. Here the matrix is part of the conversion, so this thread converts the picture on the screen
@@ -11818,35 +11820,46 @@ static enum rv_again rv_tint_convert_locked(PectinV3DDevice *dev, PectinV3DTextu
     const kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 6u, NULL, NULL);
     return kr == KERN_SUCCESS ? RV_AGAIN_DONE : kr == (kern_return_t)0xe00002d5 ? RV_AGAIN_LATER : RV_AGAIN_FAILED;
 }
+/* A surface of the desktop for a thread beside the one that draws it, with an import of its own, so that WindowServer
+ * can release its texture meanwhile. Nil for a format that no display surface has. The surface has to be locked. */
+static PectinV3DTexture *rv_own_texture(PectinV3DDevice *dev, void *surface) {
+    const uint32_t kind = IOSurfaceGetPixelFormat(surface);
+    uint32_t handle = 0, va = 0;
+    if ((kind != 0x42475241u && kind != 0x52476841u) || !pectin_import(gDev.conn, IOSurfaceGetID(surface), &handle, &va)) return nil;
+    PectinV3DTexture *t = [[PectinV3DTexture alloc] init];
+    t->_device = dev; t->_conn = gDev.conn;
+    t->_pixelFormat = kind == 0x42475241u ? 80u : 115u;
+    t->_width = IOSurfaceGetWidth(surface); t->_height = IOSurfaceGetHeight(surface);
+    t->_pitch = IOSurfaceGetBytesPerRow(surface);
+    t->_bytesLen = IOSurfaceGetAllocSize(surface);
+    t->_contents = IOSurfaceGetBaseAddress(surface);
+    t->_iosurface = surface;
+    t->_lastIosurfSeed = IOSurfaceGetSeed(surface);
+    t->_cpuDirty = 1;
+    t->_boHandle = handle; t->_gpuVa = va;
+    return t;
+}
+/* Without the flush of -dealloc. The kernel keeps the import, and with it the surface, for a job that uses it. */
+static void rv_own_release(PectinV3DTexture *t) {
+    if (!t) return;
+    rv_release_bo(gDev.conn, t->_boHandle);
+    t->_iosurface = NULL; t->_contents = NULL;
+    t->_boHandle = t->_gpuVa = 0;
+    [t release];
+}
 static enum rv_again rv_tint_convert(PectinV3DDevice *dev, unsigned which, uint32_t sid) {
     void *surface = IOSurfaceLookup(sid);
     if (!surface) return RV_AGAIN_FAILED;
     enum rv_again result = RV_AGAIN_FAILED;
-    const uint32_t kind = IOSurfaceGetPixelFormat(surface);
-    uint32_t handle = 0, va = 0;
-    if ((kind == 0x42475241u || kind == 0x52476841u) && IOSurfaceLock(surface, 1u, NULL) == KERN_SUCCESS) {
-        /* An import of its own, so that WindowServer can release its texture meanwhile. */
-        if (pectin_import(gDev.conn, sid, &handle, &va)) {
-            PectinV3DTexture *source = [[PectinV3DTexture alloc] init];
-            source->_device = dev; source->_conn = gDev.conn;
-            source->_pixelFormat = kind == 0x42475241u ? 80u : 115u;
-            source->_width = IOSurfaceGetWidth(surface); source->_height = IOSurfaceGetHeight(surface);
-            source->_pitch = IOSurfaceGetBytesPerRow(surface);
-            source->_bytesLen = IOSurfaceGetAllocSize(surface);
-            source->_contents = IOSurfaceGetBaseAddress(surface);
-            source->_iosurface = surface;
-            source->_lastIosurfSeed = IOSurfaceGetSeed(surface);
-            source->_cpuDirty = 1;
-            source->_boHandle = handle; source->_gpuVa = va;
+    if (IOSurfaceLock(surface, 1u, NULL) == KERN_SUCCESS) {
+        PectinV3DTexture *source = rv_own_texture(dev, surface);
+        if (source) {
             if (source->_width <= 4096u && source->_height <= 2160u) {
                 os_unfair_lock_lock(&gScanoutStagesLock);
                 result = rv_tint_convert_locked(dev, source, which, sid);
                 os_unfair_lock_unlock(&gScanoutStagesLock);
             }
-            rv_release_bo(gDev.conn, handle);   /* as above, and it holds the surface */
-            source->_iosurface = NULL; source->_contents = NULL;
-            source->_boHandle = source->_gpuVa = 0;
-            [source release];
+            rv_own_release(source);
         }
         IOSurfaceUnlock(surface, 1u, NULL);
     }
@@ -12026,6 +12039,106 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         }
     }
     os_unfair_lock_unlock(&gScanoutStagesLock);
+}
+
+/* ---- The scaler that QuartzCore copies mirrored displays with (renderer/scaler.h) ----
+ * Unlike Apple: it filters bilinearly, reads and writes only the two formats of the desktop, and clears the rest of
+ * the destination itself. */
+static kern_return_t rv_scale_draw(PectinV3DTexture *src, PectinV3DTexture *dst, const PectinScalerRequest *r) {
+    const float w = (float)src->_width, h = (float)src->_height, unit = 1.0f / 65536.0f;
+    float x0 = 0.0f, y0 = 0.0f, x1 = w, y1 = h;
+    int x = 0, y = 0, dw = (int)dst->_width, dh = (int)dst->_height;
+    if (r->from[2] && r->from[3]) {
+        x0 = (float)r->from[0] * unit; y0 = (float)r->from[1] * unit;
+        x1 = x0 + (float)r->from[2] * unit; y1 = y0 + (float)r->from[3] * unit;
+    }
+    if (r->to[2] && r->to[3]) {
+        x = (int)r->to[0]; y = (int)r->to[1];
+        dw = (int)r->to[2]; dh = (int)r->to[3];
+    }
+    if (!(x0 >= 0.0f && y0 >= 0.0f && x1 <= w && y1 <= h) || x < 0 || y < 0 || dw <= 0 || dh <= 0 ||
+        dw > (int)dst->_width - x || dh > (int)dst->_height - y) return (kern_return_t)0xe00002c2;   /* kIOReturnBadArgument */
+    const float clamp[4] = {x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f};
+    const BOOL flipX = (r->options & PECTIN_SCALER_FLIP_X) != 0, flipY = (r->options & PECTIN_SCALER_FLIP_Y) != 0;
+    uint64_t seq = 0;
+    for (int tries = 0; tries < 200; ++tries) {
+        mfws_submit();   /* the picture to copy may still be in the open job */
+        const int drawn = rv_gpu_copy_quad_ex(src, dst, x, y, dw, dh, flipX ? x1 : x0, flipY ? y1 : y0, flipX ? x0 : x1,
+                                              flipY ? y0 : y1, clamp, 4, MFWS_BLEND_NONE, NULL, &seq);
+        if (drawn == MFWS_OPEN) { usleep(100); continue; }
+        return drawn && (!seq || mfws_wait_job(seq, NULL)) ? KERN_SUCCESS : (kern_return_t)0xe00002ca;   /* kIOReturnIOError */
+    }
+    return (kern_return_t)0xe00002d5;   /* kIOReturnBusy */
+}
+static kern_return_t rv_scale_surfaces(PectinV3DDevice *dev, void *from, void *to, const PectinScalerRequest *r) {
+    const BOOL fill = (r->options & PECTIN_SCALER_FILL) != 0;
+    /* The borders around a picture, just before it is copied: rv_scale_draw clears them. */
+    if (fill && (r->to[2] < IOSurfaceGetWidth(to) || r->to[3] < IOSurfaceGetHeight(to))) return KERN_SUCCESS;
+    PectinV3DTexture *dst = rv_own_texture(dev, to), *src = fill ? nil : rv_own_texture(dev, from);
+    kern_return_t kr = (kern_return_t)0xe00002c7;   /* kIOReturnUnsupported */
+    if (dst && fill) {
+        const float s = 1.0f / 255.0f;
+        if (rv_gpu_clear(dst, r->fill[1] * s, r->fill[2] * s, r->fill[3] * s, r->fill[0] * s)) kr = KERN_SUCCESS;
+        mfws_flush();
+    } else if (dst && src) {
+        kr = rv_scale_draw(src, dst, r);
+    }
+    if (kr == KERN_SUCCESS) {
+        rv_tex_mark_gpu_wrote(dst, 1);
+        dst->_rvSurfTries = 7;   /* ask for the name at once */
+        if (gDev.displayDirectedSwaps && pectin_surface_kind(dst) == PectinFramebuffer) {
+            uint64_t job = 0;
+            pectin_stage_dual_scanout(dev, dst, YES, NO, &job);
+        } else {
+            rv_tex_sync_for_cpu(dst);   /* another process may read it */
+        }
+    }
+    rv_own_release(src);
+    rv_own_release(dst);
+    return kr;
+}
+/* QuartzCore counts on events when a surface has been read or written. There is no need to wait for them: the GPU does
+ * the work of WindowServer in its order. */
+static void rv_scale_signal(const PectinScalerEvent *e) {
+    if (!e->port) return;
+    id event = [[objc_getClass("IOSurfaceSharedEvent") alloc] initWithMachPort:e->port];
+    if (event && [event signaledValue] < e->signal) [event setSignaledValue:e->signal];
+    [event release];
+}
+static kern_return_t rv_scale_request(void *device, const PectinScalerRequest *r) {
+    kern_return_t kr = (kern_return_t)0xe00002c7;   /* kIOReturnUnsupported */
+    const uint64_t start = rv_uptime_ns();
+    void *from = IOSurfaceLookup(r->source), *to = IOSurfaceLookup(r->destination);
+    if (from && to && !(r->options & PECTIN_SCALER_ROTATE)) {
+        @autoreleasepool {
+            if (IOSurfaceLock(from, 1u, NULL) == KERN_SUCCESS) {
+                if (IOSurfaceLock(to, 0u, NULL) == KERN_SUCCESS) {
+                    kr = rv_scale_surfaces((PectinV3DDevice *)device, from, to, r);
+                    IOSurfaceUnlock(to, 0u, NULL);
+                }
+                IOSurfaceUnlock(from, 1u, NULL);
+            }
+        }
+    }
+    @autoreleasepool {
+        rv_scale_signal(&r->sourceEvent);
+        rv_scale_signal(&r->destinationEvent);
+    }
+    static unsigned told;
+    if ((told < 10u || (kr != KERN_SUCCESS && told < 40u)) && ++told)
+        PECTIN_PRESENT_LOG("scaler: surface %u %zux%zu %08x -> %u %zux%zu %08x options=0x%llx in %llu us rc=0x%x", r->source, from ? IOSurfaceGetWidth(from) : 0,
+                           from ? IOSurfaceGetHeight(from) : 0, from ? IOSurfaceGetPixelFormat(from) : 0, r->destination, to ? IOSurfaceGetWidth(to) : 0,
+                           to ? IOSurfaceGetHeight(to) : 0, to ? IOSurfaceGetPixelFormat(to) : 0, (unsigned long long)r->options,
+                           (unsigned long long)(rv_uptime_ns() - start) / 1000u, (unsigned)kr);
+    if (from) CFRelease(from);
+    if (to) CFRelease(to);
+    return kr;
+}
+static void *rv_scale_main(void *device) {
+    const kern_return_t kr = pectin_follow_scaler(gDev.conn, rv_scale_request, device);
+    PECTIN_PRESENT_LOG("no scaler for mirrored displays: 0x%x", (unsigned)kr);
+    (void)kr;
+    return NULL;
 }
 
 /* Persistent non-owning texture wrappers around the two kernel HVS scanout buffers
@@ -12878,75 +12991,16 @@ static id rv_addon_device(const char *symbol, mach_port_t port) {
     return make ? make(port) : nil;
 }
 
-/* The kernel announces a scaler that processes HDR, without which QuartzCore offers no HDR modes, but nothing can use
- * it: WindowServer aborts when it opens the scaler to copy a mirrored display's picture. With an add-on the kernel
- * announces none. QuartzCore's own settings make it adapt HDR videos and copy these pictures on the GPU. */
-static void (*rv_set_option)(unsigned, unsigned);
-/* The GPU copies for a display only if QuartzCore scales the picture itself. That would also keep videos that need
- * scaling off the display's own planes, so it is on only while displays are mirrored.
- * FIXME: QuartzCore ties a framebuffer to the display that first uses it on the GPU, and stops WindowServer when
- * another one draws into it. A display that was shown on another one can therefore not show another one later,
- * unless its framebuffers were replaced in between, for example by a new resolution. A virtual display that shows
- * another one still opens the scaler, which also stops WindowServer. */
-enum { rv_option_no_display_scaling = 195 };
-@interface NSObject (PectinMirroring)
-+ (id)serverIfRunning;
-- (id)displays;
-- (id)clones;
-@end
-typedef void (*rv_clone_fn)(id, SEL, id);
-typedef void (*rv_add_clone_fn)(id, SEL, id, id);
-static rv_add_clone_fn rv_add_clone;
-static rv_clone_fn rv_remove_clone;
-static void (*rv_remove_clones)(id, SEL);
-static void rv_mirroring_changed(void) {
-    id displays = [[objc_getClass("CAWindowServer") serverIfRunning] displays];
-    unsigned mirrored = 0;
-    for (NSUInteger i = 0, n = [displays count]; i < n && !mirrored; ++i) mirrored = [[[displays objectAtIndexedSubscript:i] clones] count] != 0;
-    rv_set_option(rv_option_no_display_scaling, mirrored);
-}
-static void rv_display_add_clone(id display, SEL cmd, id clone, id options) {
-    rv_set_option(rv_option_no_display_scaling, 1);   /* before the first picture is copied */
-    rv_add_clone(display, cmd, clone, options);
-}
-static void rv_display_remove_clone(id display, SEL cmd, id clone) {
-    rv_remove_clone(display, cmd, clone);
-    rv_mirroring_changed();
-}
-static void rv_display_remove_clones(id display, SEL cmd) {
-    rv_remove_clones(display, cmd);
-    rv_mirroring_changed();
-}
-static void rv_mirror_on_gpu(const char *(*option)(unsigned)) {
-    const unsigned copies = 183;
-    const char *a = option(copies), *b = option(rv_option_no_display_scaling);
-    id display = objc_getClass("CAWindowServerDisplay");
-    void *add = display ? class_getInstanceMethod(display, @selector(addClone:options:)) : NULL;
-    void *remove = display ? class_getInstanceMethod(display, @selector(removeClone:)) : NULL;
-    void *removeAll = display ? class_getInstanceMethod(display, @selector(removeAllClones)) : NULL;
-    if (!a || strcmp(a, "CA_FORCE_COPY_SURFACE_GPU") || !b || strcmp(b, "CA_DISABLE_DISPLAY_SCALING") ||
-        !add || !remove || !removeAll) {
-        pectin_public_log("QuartzCore has no setting for mirroring on the GPU");
-        return;
-    }
-    rv_set_option(copies, 1);
-    rv_add_clone = (rv_add_clone_fn)method_getImplementation(add);
-    rv_remove_clone = (rv_clone_fn)method_getImplementation(remove);
-    rv_remove_clones = (void (*)(id, SEL))method_getImplementation(removeAll);
-    method_setImplementation(add, (void *)rv_display_add_clone);
-    method_setImplementation(remove, (void *)rv_display_remove_clone);
-    method_setImplementation(removeAll, (void *)rv_display_remove_clones);
-}
+/* QuartzCore adapts HDR videos with the scaler if there is one that processes HDR, and without one it offers no HDR
+ * modes. The kernel announces one for WindowServer only, and its settings make QuartzCore adapt videos on the GPU. */
 static void rv_scale_on_gpu(void) {
     static int done;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
     const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
     const char *(*value)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugValueEnvVariableName");
     void (*setValue)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugValue");
-    rv_set_option = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
-    if (!option || !value || !rv_set_option || !setValue) return;
-    const char *prog = getprogname();
-    if (prog && !strcmp(prog, "WindowServer")) rv_mirror_on_gpu(option);
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    if (!option || !value || !setOption || !setValue) return;
     const unsigned forced = 62, which = 65, gpu = 2;
     const char *a = option(forced), *b = value(which);
     if (!a || strcmp(a, "CA_FORCE_PREFERRED_TONEMAP_ACCELERATOR") || !b || strcmp(b, "CA_PREFERRED_TONEMAP_ACCELERATOR")) {
@@ -12954,7 +13008,7 @@ static void rv_scale_on_gpu(void) {
         return;
     }
     setValue(which, gpu);
-    rv_set_option(forced, 1);
+    setOption(forced, 1);
 }
 
 #include "window_surface.h"
@@ -13021,6 +13075,11 @@ PECTIN_RESOLVE_FALLBACK
             PECTIN_TRACE("IOMFB display-directed hardware swaps enabled");
             if (IOServiceOpen(port, mach_task_self(), 0, &gDev.waitConn) != KERN_SUCCESS) gDev.waitConn = 0;   /* tint.h */
         }
+    }
+    if (gDev.isWindowServer && gDev.hwCtx.initialized) {
+        static int scaling;
+        if (!__atomic_exchange_n(&scaling, 1, __ATOMIC_ACQ_REL) &&
+            !mf_thread_start("pectin.graphics.scaler", rv_scale_main, [self retain])) [self release];
     }
     if (gDev.isWindowServer && gDev.conn && !gDisplay.cpu[0] &&
         pectin_refresh_display(&gDisplay, gDev.conn) == PectinDisplayReplaced) {

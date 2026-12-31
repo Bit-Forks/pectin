@@ -278,6 +278,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_gMetaClass_IOUserClient", "__ZN12IOUserClient10gMetaClassE"),
     ("kpi_gMetaClass_IOAccelerator", "__ZN13IOAccelerator10gMetaClassE"),
     ("kpi_gMetaClass_IOGPU", "__ZN5IOGPU10gMetaClassE"),
+    ("kpi_gMetaClass_AppleM2ScalerCSCDriver", "__ZN22AppleM2ScalerCSCDriver10gMetaClassE"),
     ("kpi_gMetaClass_IOBootFramebuffer", "__ZN17IOBootFramebuffer10gMetaClassE"),
     ("kpi_gMetaClass_IOMobileFramebuffer", "__ZN19IOMobileFramebuffer10gMetaClassE"),
     ("kpi_gMetaClass_IOMobileFramebufferLegacy", "__ZN25IOMobileFramebufferLegacy10gMetaClassE"),

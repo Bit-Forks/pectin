@@ -635,6 +635,7 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOUserClient;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOAccelerator;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOGPU;
+extern const pectin::OSMetaClass kpi_gMetaClass_AppleM2ScalerCSCDriver;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOBootFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebufferLegacy;

@@ -111,6 +111,7 @@ int32_t show_again(void *task, uintptr_t owner, uint32_t display, uint32_t sid) 
 void direct_forget(uint32_t sid) noexcept;
 /* A picture that the driver draws later. 0: its swap cannot be held back. */
 uint32_t awaited_open(void *task, uintptr_t owner, uint32_t sid) noexcept;
+uint32_t awaited_open(void *task, uint32_t sid) noexcept;
 /* Has its swap come? */
 bool awaited_swapped(void *task, uintptr_t owner, uint32_t ticket) noexcept;
 /* It is drawn or given up. Carries out a swap that came in the meantime. */

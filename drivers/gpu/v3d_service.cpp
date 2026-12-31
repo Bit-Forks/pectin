@@ -20,6 +20,7 @@
 #include "v3d_service.hpp"
 #include "addon_slot.h"
 #include "display_bcm2712.hpp"
+#include "scaler_service.hpp"
 #include "submission.hpp"
 #include "service_class.hpp"
 #include "vc_mailbox.hpp"
@@ -41,7 +42,6 @@ inline constexpr uint32_t kUcTaskOffset    = 0x180u;
 inline constexpr uint32_t kUcSurfaceOffset = 0x188u;
 
 ServiceClass<kSgxInstanceSize> profilerNode{};
-ServiceClass<kSgxInstanceSize> scaler{};
 ServiceClass<kSvcInstanceSize> accelerator{};
 ServiceClass<kUcInstanceSize> clients{};
 Publication live{};
@@ -177,7 +177,6 @@ void publish_client_usage() noexcept {
 }
 
 const OSMetaClass *sgx_getMetaClass(const void *) noexcept { return profilerNode.type.as_meta(); }
-const OSMetaClass *scaler_getMetaClass(const void *) noexcept { return scaler.type.as_meta(); }
 
 /* =========================================================================
  * IOAccelV3DUserClient virtual methods
@@ -419,16 +418,7 @@ uint32_t requested_display(const IOExternalMethodArguments &args) noexcept {
                 return kIOReturnBadArgument;
             }
             // The negotiated route is owned by the WindowServer task, not by applications.
-            constexpr uint32_t kWindowServerUid = 88u;
-            char name[32];
-            mem_zero(name, sizeof(name));
-            kpi_proc_selfname(name, sizeof(name));
-            constexpr char expected[] = "WindowServer";
-            const void *cred = kpi_kauth_cred_get();
-            if (!cred || kpi_kauth_cred_getuid(cred) != kWindowServerUid) return kIOReturnUnsupported;
-            for (size_t i = 0; i < sizeof(expected); ++i) {
-                if (name[i] != expected[i]) return kIOReturnUnsupported;
-            }
+            if (!called_by_window_server()) return kIOReturnUnsupported;
             const auto task = client_task(self);
             uint32_t outputs = 0u;
             const IOReturn rc = display::enable_display_swaps(task, uc_owner(self), args->scalarOutputCount >= 2u, outputs);
@@ -628,12 +618,10 @@ AcceleratorBase accelerator_base() noexcept {
             kpi::kVtableSlotsIOAccelerator, kpi_IOAccelerator_ctor};
 }
 
-bool define_classes(const OSMetaClass *base_meta, bool &hasNode, bool &hasScaler) noexcept {
+bool define_classes(const OSMetaClass *base_meta, bool &hasNode) noexcept {
     void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     hasNode =
         profilerNode.type.init("PectinPi5SGXNode", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
-    hasScaler =
-        scaler.type.init("AppleM2ScalerParavirtDriver", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
     if (!clients.type.init("IOAccelV3DUserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize, uc_alloc) ||
         !accelerator.type.init("PectinV3DAccelerator", base_meta, kSvcInstanceSize, svc_alloc)) {
         if (mod) kpi_OSMetaClass_postModLoad(mod);
@@ -710,25 +698,6 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
     return publish_node(sgx, resources) ? sgx : resources;
 }
 
-/* QuartzCore offers HDR modes only on a Mac whose scaler processes HDR, which it looks up by this name in a
- * virtual machine. This one only says so and cannot be opened.
- * Unlike Apple: PectinMetal keeps the work itself on the GPU.
- * Left out with an add-on, whose monitors have no HDR modes: without a scaler, QuartzCore copies every mirrored
- * picture on the GPU. */
-void publish_scaler(IOService *resources) noexcept {
-    if (!scaler.prepare(kpi_vtable_IOService, kpi::kVtableSlotsIOService,
-                        [](auto *m) { permanent_methods(m, scaler_getMetaClass); })) return;
-    auto *node = scaler.create(kpi_IOService_ctor);
-    if (!node || !kpi_IOService_init(node, nullptr)) return;
-    kpi_IORegistryEntry_setName(node, "AppleM2ScalerParavirtDriver", nullptr);
-    if (OSDictionary *can = kpi_OSDictionary_withCapacity(1u)) {
-        kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesHDR", kpi_OSBoolean_withBoolean(true));
-        kpi_IORegistryEntry_setPropObj(node, "IOSurfaceAcceleratorCapabilitiesDict", reinterpret_cast<OSObject *>(can));
-        kpi_OSObject_release(reinterpret_cast<const OSObject *>(can));
-    }
-    (void)publish_node(node, resources);
-}
-
 IOService *publish_accelerator() noexcept {
     (void)hevc::service::init();
     if (!window_surface::init()) return nullptr;
@@ -739,8 +708,8 @@ IOService *publish_accelerator() noexcept {
         if (g_client_usage) mem_zero(g_client_usage, bytes);
     }
     const auto base = accelerator_base();
-    bool hasNode = false, hasScaler = false;
-    if (!define_classes(base.meta, hasNode, hasScaler)) return nullptr;
+    bool hasNode = false;
+    if (!define_classes(base.meta, hasNode)) return nullptr;
     if (!accelerator.prepare(base.table, base.slots, [](auto *m) {
         permanent_methods(m, svc_getMetaClass);
         set_vslot(m, kpi::kSlotNewUserClient4, svc_newUserClient4);
@@ -755,7 +724,7 @@ IOService *publish_accelerator() noexcept {
     describe_gpu(svc, gpu);
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
-    if (hasScaler && !pectin_addon_slot.entry) publish_scaler(resources);
+    if (!pectin_addon_slot.entry) scaler::publish(resources);
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
@@ -773,6 +742,20 @@ IOService *publish_accelerator() noexcept {
 }
 
 } // namespace
+
+bool called_by_window_server() noexcept {
+    constexpr uint32_t kWindowServerUid = 88u;
+    char name[32];
+    mem_zero(name, sizeof(name));
+    kpi_proc_selfname(name, sizeof(name));
+    constexpr char expected[] = "WindowServer";
+    const void *cred = kpi_kauth_cred_get();
+    if (!cred || kpi_kauth_cred_getuid(cred) != kWindowServerUid) return false;
+    for (size_t i = 0; i < sizeof(expected); ++i) {
+        if (name[i] != expected[i]) return false;
+    }
+    return true;
+}
 
 bool register_service() noexcept {
     if (!v3d::is_online() || !live.install(publish_accelerator)) return false;

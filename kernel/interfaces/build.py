@@ -81,6 +81,7 @@ SOURCES = [
     "v3d71_hw.cpp",
     "v3d_service.cpp",
     "window_surface.cpp",
+    "scaler_service.cpp",
     "display_iommu.cpp",
     "display_bcm2712.cpp",
     "dsi_rp1.cpp",
@@ -380,7 +381,7 @@ def main() -> None:
     # use -Oz, the V3D queue and the display use -Os, and block I/O keeps -O2.
     compact = {
         "dsi_rp1.cpp", "v3d_service.cpp", "hevc_service.cpp",
-        "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_service.cpp",
+        "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_service.cpp", "scaler_service.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",

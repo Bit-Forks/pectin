@@ -4583,6 +4583,10 @@ uint32_t awaited_open(task_t task, uintptr_t owner, uint32_t sid) noexcept {
     return ticket;
 }
 
+uint32_t awaited_open(task_t task, uint32_t sid) noexcept {
+    return awaited_open(task, __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE), sid);
+}
+
 bool awaited_swapped(task_t task, uintptr_t owner, uint32_t ticket) noexcept {
     if (!owns_dual_presentation(task, owner) || !g_swaps_lock) return false;
     kpi_IOLockLock(g_swaps_lock);
