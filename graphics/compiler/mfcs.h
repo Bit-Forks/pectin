@@ -54,7 +54,7 @@ struct mfcs_buffer {
     * (MTLAttributeStrideStatic): Apple's GPU then reads every vertex at the same place */
    uint32_t attr_stride;
    uint32_t surface_id;  /* nonzero for IOSurface-backed storage */
-   uint8_t owned_bo;     /* direct allocation with one handle, no heap, mirror or import */
+   uint8_t owned_bo;     /* direct allocation with one handle, no heap or import */
    const void *contents; /* what the CPU has written at 'offset', if it may be read ('size' bytes): see fs_values */
 };
 
@@ -465,11 +465,12 @@ struct mfws_surface;
 void mfrp_set_shared_jobs(int (*call)(const struct mfws_surface *surface, struct mf_job *part, uint64_t *receipt),
                           void (*submit)(void));
 void mfrp_pass_share(struct mfrp_pass *pass, const struct mfws_surface *surface);
-/* Set on the owning encoder thread before drawing. The pass calls prepare(ctx)
+/* Set on the owning encoder thread before drawing. The pass calls prepare(ctx, 0)
  * synchronously before each intermediate job's texture copies and submit, with
- * the backend mutex held. The callback must not re-enter this backend. The
+ * the backend mutex held. If it returns 0, no pass may be running for the work it
+ * has to do: the pass waits for all of them and calls prepare(ctx, 1). The callback must not re-enter this backend. The
  * caller owns ctx through pass end/abort and prepares the final job itself. */
-void mfrp_pass_set_prepare_split(struct mfrp_pass *pass, void (*prepare)(void *), void *ctx);
+void mfrp_pass_set_prepare_split(struct mfrp_pass *pass, int (*prepare)(void *ctx, int idle), void *ctx);
 /* Called after WS mirrors are uploaded, immediately before pass end. Only narrows
  * the supertile range when verified positions or a scissor bound every draw. */
 typedef const void *(*mfrp_ws_lookup)(void *ctx, uint32_t handle, uint32_t va, size_t *size);
@@ -493,7 +494,8 @@ int mfrp_pass_set_zs_store(struct mfrp_pass *pass, uint8_t stencil, uint8_t stor
 /* Occlusion queries: the pass writes a 64-bit sample count to 'results' at every offset counted at, 0 without
  * draws, or 1 for any samples if the offset is boolean. With 'add' the count is added to what 'results' holds, and a
  * boolean result sets its lowest bit.
- * The pass must not be queued (mfrp_enqueue), and 'results' must last until it ends. */
+ * A pass that counts (mfrp_pass_counts) must not be queued (mfrp_enqueue), and 'results' must last until it ends. */
+int mfrp_pass_counts(const struct mfrp_pass *pass);
 void mfrp_pass_set_visibility(struct mfrp_pass *pass, void *results, size_t size, int add);
 int mfrp_pass_count_at(struct mfrp_pass *pass, uint32_t offset, int boolean, char *err, size_t err_size);
 /* A render pass barrier (textureBarrier, memoryBarrier... after the fragment or tile stage):

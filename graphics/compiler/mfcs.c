@@ -69,6 +69,7 @@ static struct mf_iokit g_kio;
 static struct mf_iokit *g_kio_used;
 static void rp_drain_locked(void);
 static void rp_wait_handle_locked(uint32_t handle);
+static void rp_zs_invalidate(const struct mfrp_pass *ps);
 static void rp_wait_access_locked(uint32_t handle, uint32_t va, bool shared_read);
 static inline uint32_t rp_last_kr(void) { return g_kio_used ? (uint32_t)g_kio_used->last_kr : 0u; }
 static inline uint64_t rp_last_job_us(void) { return g_kio_used ? g_kio_used->last_job_us : 0u; }
@@ -7658,8 +7659,9 @@ struct mfrp_pass {
    uint8_t *vis_mode;              /* of each result: 0 not used, 1 boolean, 2 counting */
    struct mf_bo *vis_bo[RP_MAX_COUNTERS / RP_BO_COUNTERS];   /* the GPU's counters */
    uint32_t njobs, draws_done;
+   bool parts;                     /* earlier jobs were queued as passes of their own (rp_part) */
    uint32_t barriers;              /* jobs ended by mfrp_pass_barrier */
-   void (*prepare_split)(void *);
+   int (*prepare_split)(void *, int);
    void *prepare_ctx;
    /* These refer to pass-owned arena uploads or client BO wrappers, never
     * caller setBytes pointers. The mirrors themselves are resolved at submit. */
@@ -7674,7 +7676,7 @@ struct mfrp_pass {
 
 /* job pools (control lists, tile state) reused across passes */
 #define RP_MAX_POOLS 16
-#define RP_APP_POOLS 4   /* an application's pools can hold the large lists */
+#define RP_APP_POOLS 6   /* an application's pools can hold the large lists */
 /* A pass has a pool from mfrp_pass_begin until it retires. An application that encodes on several threads can have
  * many passes open, so only its submitted passes stay below RP_APP_POOLS. One pool is left for building the next pass.
  * Submitted passes retain their job, tile memory, uploads, pinned images and BO wrappers. */
@@ -8492,6 +8494,8 @@ rp_counter_offset(uint32_t i)
 static void
 rp_pass_free_locked(struct mfrp_pass *ps)
 {
+   if (ps->parts)
+      rp_drain_locked();   /* they use its memory */
    mf_job_destroy(&ps->job);
    for (unsigned i = 0; i < ARRAY_SIZE(ps->vis_bo); ++i)
       if (ps->vis_bo[i])
@@ -8593,6 +8597,7 @@ rp_retire_locked(void)
    if (!ok) {
       for (uint32_t i = 0; i < ps->nrt; i++)
          if (ps->rts[i].surf.bo) shadow_cache_invalidate_locked(ps->rts[i].surf.bo->handle, ps->output.sid);
+      rp_zs_invalidate(ps);
       uint32_t none = PECTIN_FAULT_NONE;
       const uint32_t fault = g_kio_used->last_fault ? g_kio_used->last_fault : PECTIN_FAULT_OTHER;
       __atomic_compare_exchange_n(&ps->ticket->fault, &none, fault, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
@@ -8602,6 +8607,7 @@ rp_retire_locked(void)
    memmove(in_flight, in_flight + 1, in_flight_count * sizeof(in_flight[0]));
    --g_kio_used->render_pending;
    __atomic_sub_fetch(&ps->ticket->outstanding, 1u, __ATOMIC_RELEASE);
+   ps->parts = false;   /* they came first */
    rp_pass_free_locked(ps);
 }
 
@@ -9008,8 +9014,7 @@ rp_can_queue(const struct mfrp_pass *ps)
    const struct mf_bo *target = ps->job.rt[0].surf.bo;
    const bool tracked = !ps->output.mark || (target && ps->output.sid &&
       ps->output.sid == target->surface_id && ps->output.handle == target->handle);
-   return rp_queues(ps) && tracked && ps->nrt == 1 && !ps->zs_on && ps->samples == 1 && ps->layers == 1 &&
-          ps->njobs == 1;
+   return rp_queues(ps) && tracked && ps->samples == 1 && ps->layers == 1;
 }
 
 static void
@@ -9025,7 +9030,8 @@ rp_in_flight(struct mfrp_pass *ps)
 static bool
 rp_share(struct mfrp_pass *ps)
 {
-   if (!ps->share || !g_call_job || ps->writes_memory || ps->failed || !rp_can_queue(ps) || !rp_wait_inputs(ps))
+   if (!ps->share || !g_call_job || ps->writes_memory || ps->failed || ps->nrt != 1 || ps->zs_on || ps->njobs != 1 ||
+       !rp_can_queue(ps) || !rp_wait_inputs(ps))
       return false;
    if (in_flight_count == rp_in_flight_limit()) rp_retire_locked();
    if (!g_call_job(ps->share, &ps->job, &ps->receipt))
@@ -9087,10 +9093,46 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
 }
 
 void
-mfrp_pass_set_prepare_split(struct mfrp_pass *ps, void (*prepare)(void *), void *ctx)
+mfrp_pass_set_prepare_split(struct mfrp_pass *ps, int (*prepare)(void *, int), void *ctx)
 {
    ps->prepare_split = prepare;
    ps->prepare_ctx = ctx;
+}
+
+/* The pass's current job as a pass of its own, so that the next job can be recorded while the GPU works on this one.
+ * It takes the control lists and the texture copies. Uploads, the memory of transient aspects and the wrappers the
+ * job points at stay with 'ps', which outlives it. NULL: the job has to finish first. */
+static struct mfrp_pass *
+rp_part(struct mfrp_pass *ps)
+{
+   if (!rp_can_queue(ps) || ps->writes_memory || ps->share || ps->output.mark || ps->vis_mode)
+      return NULL;
+   uint32_t wraps = 0;
+   for (const struct rp_chunk *c = ps->wraps; c; c = c->next)
+      wraps += c->used;
+   struct mfrp_pass *part = calloc(1, sizeof(*part));
+   struct rp_chunk *list = calloc(1, sizeof(*list) + wraps * sizeof(struct mf_bo));
+   struct mf_job_pool *pool = part && list ? rp_pool_get(ps->pool->bcl_size == 0) : NULL;
+   if (!pool) {
+      free(part);
+      free(list);
+      return NULL;
+   }
+   list->cap = wraps;
+   for (const struct rp_chunk *c = ps->wraps; c; c = c->next)
+      for (uint32_t i = 0; i < c->used; i++)
+         list->bo[list->used++] = c->bo[i];
+   *part = *ps;
+   part->wraps = list;
+   part->narena = 0;
+   memset(part->zs_scratch, 0, sizeof(part->zs_scratch));
+   memset(part->vis_bo, 0, sizeof(part->vis_bo));
+   part->vis_mode = NULL;
+   part->parts = false;
+   ps->pool = pool;
+   ps->nshadow = ps->nshadow_copied = 0;
+   ps->parts = true;
+   return part;
 }
 
 /* Preserve colour, depth and stencil across jobs in the same pass.
@@ -9135,11 +9177,11 @@ rp_split(struct mfrp_pass *ps, enum mf_rp_end reason, char *err, size_t err_size
    const uint32_t draws = ps->job.draw_count, bos = ps->job.bo_count;
    /* A capacity split can execute inside mfrp_draw, before endEncoding.
     * A texture's source may itself be a mirror, so prepare before TFU. */
-   if (ps->prepare_split) {
+   if (ps->prepare_split && !ps->prepare_split(ps->prepare_ctx, 0)) {
       /* A split can upload host mirrors before the usual end-of-pass
        * dependency check. This callback runs with the backend locked. */
       rp_drain_locked();
-      ps->prepare_split(ps->prepare_ctx);
+      ps->prepare_split(ps->prepare_ctx, 1);
    }
    if (!rp_copy_shadows(ps, err, err_size))
       return 0;
@@ -9148,19 +9190,28 @@ rp_split(struct mfrp_pass *ps, enum mf_rp_end reason, char *err, size_t err_size
       snprintf(err, err_size, "render job encoding failed (%u BOs)", bos);
       return 0;
    }
-   if (!rp_submit_render(ps, &sub)) {
+   struct mfrp_ticket *const ticket = ps->ticket;
+   struct mfrp_pass *part = rp_part(ps);
+   if (!part)
+      ps->ticket = NULL;
+   const bool ok = rp_submit_render(part ? part : ps, &sub);
+   ps->ticket = ticket;
+   if (!ok) {
+      if (part)
+         rp_pass_free_locked(part);
       snprintf(err, err_size, "render job submit failed (kr 0x%x)", rp_last_kr());
       return 0;
    }
    mf_perf_record_mfrp(mf_perf_now_ns() - t0, &ps->job, reason, 0);
-   ps->gpu_us += rp_last_job_us();
+   if (!part)
+      ps->gpu_us += rp_last_job_us();
    ps->draws_done += draws;
    /* Splitting a pass stores all targets, even those discarded at the end of the pass. */
    for (uint32_t i = 0; i < ps->nrt; i++)
       if (ps->rts[i].surf.bo)
          shadow_cache_invalidate_locked(ps->rts[i].surf.bo->handle, ps->output.sid);
    rp_zs_invalidate(ps);
-   /* the job has finished (submissions are synchronous): release shadow pins / uncached BOs */
+   /* unless a part has them, the job has finished: release shadow pins / uncached BOs */
    rp_release_shadows_locked(ps);
    logf_("mfrp: pass %ux%u split: job %u ran %u draws, %u BOs", ps->width, ps->height, ps->njobs, draws, bos);
    mf_job_destroy(&ps->job);
@@ -9321,6 +9372,12 @@ int
 mfrp_pass_writes_memory(const struct mfrp_pass *ps)
 {
    return ps->writes_memory;
+}
+
+int
+mfrp_pass_counts(const struct mfrp_pass *ps)
+{
+   return ps->vis_mode != NULL;
 }
 
 void

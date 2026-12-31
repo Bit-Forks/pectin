@@ -791,8 +791,14 @@ static inline void rv_tex_sync_for_cpu(PectinV3DTexture *t) {
         r->_gpuNeedsCpuSync = 0;
     }
 }
+/* Whether the CPU caches can stay as they are after the GPU wrote t: the CPU reaches the memory only through
+ * rv_tex_sync_for_cpu. In an application that is a texture with memory of its own. */
+static inline int rv_tex_syncs_late(PectinV3DTexture *t) {
+    PectinV3DTexture *r = rv_tex_root(t);
+    return gIsWindowServer || (r && r->_ownedBoMap && r->_boHandle && !r->_iosurface && !r->_parentBuf);
+}
 static inline int rv_tex_is_gpu_clean(PectinV3DTexture *t) {
-    if (!gIsWindowServer || !t) return 0;
+    if (!t || !rv_tex_syncs_late(t)) return 0;
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r || r->_parentBuf) return 0;
     rv_tex_refresh_iosurf(r);
@@ -4329,6 +4335,10 @@ static inline void rv_mir_unlock(void) { os_unfair_lock_unlock(&gMirLock); }
 static BOOL rv_owned_buffer(PectinV3DBuffer *b) {
     return b && b->_boHandle && b->_gpuVa && !b->_isNoCopy && !b->_iosurface && !b->_rvHeap;
 }
+/* The same for the copy an application's buffer has in GPU memory. An upload waits for the passes that read it. */
+static BOOL rv_stable_buffer(PectinV3DBuffer *b) {
+    return rv_owned_buffer(b) || (!gIsWindowServer && b && b->_mirHandle && !(b->_boHandle && b->_gpuVa));
+}
 static BOOL rv_owned_texture(PectinV3DTexture *t) {
     PectinV3DTexture *root = rv_tex_root(t);
     return root && root->_ownedBoMap && root->_boHandle && root->_boHandle == t->_boHandle &&
@@ -4401,8 +4411,21 @@ static void rv_mirror_note(struct rv_mirror_set *ms, PectinV3DBuffer *b) {
     }
     ms->b[ms->n++] = [b retain];
 }
+static BOOL rv_buf_changed(PectinV3DBuffer *b) {
+    if (!b || !b->_mirHandle || (b->_boHandle && b->_gpuVa)) return NO;
+    rv_mir_lock();
+    const BOOL changed = memcmp(b->_mirMap, b->_contents, b->_length) != 0;
+    rv_mir_unlock();
+    return changed;
+}
+/* Passes that still run can read the same mirrors, so only new contents are copied, and only once those are done. */
 static void rv_mirror_upload(struct rv_mirror_set *ms) {
-    for (NSUInteger i = 0; i < ms->n; ++i) rv_buf_upload(ms->b[i]);
+    for (; ms->uploaded < ms->n; ++ms->uploaded) {
+        PectinV3DBuffer *b = ms->b[ms->uploaded];
+        if (!rv_buf_changed(b)) continue;
+        mfrp_wait_resource(b->_mirHandle);
+        rv_buf_upload(b);
+    }
 }
 /* Render passes can submit during a draw as well as at barriers. Prepare only
  * newly retained mirrors: uploading again could overwrite a prior GPU store.
@@ -4411,6 +4434,14 @@ static void rv_mirror_upload(struct rv_mirror_set *ms) {
 static void rv_mirror_prepare_render(void *ctx) {
     struct rv_mirror_set *ms = ctx;
     for (; ms->uploaded < ms->n; ++ms->uploaded) rv_buf_upload(ms->b[ms->uploaded]);
+}
+static int rv_mirror_prepare_split(void *ctx, int idle) {
+    const struct rv_mirror_set *ms = ctx;
+    BOOL changed = gIsWindowServer;
+    for (NSUInteger i = ms->uploaded; !idle && !changed && i < ms->n; ++i) changed = rv_buf_changed(ms->b[i]);
+    if (changed && !idle) return 0;
+    rv_mirror_prepare_render(ctx);
+    return 1;
 }
 static void rv_mirror_writeback(struct rv_mirror_set *ms) {
     for (NSUInteger i = 0; i < ms->n; ++i) rv_buf_writeback(ms->b[i]);
@@ -4448,7 +4479,7 @@ static PectinV3DBuffer *rv_used_note(struct rv_used_set *us, id res) {
         us->b = nb;
         us->cap = cap;
     }
-    us->gpu[us->n] = (struct mfcs_buffer){ .handle = bh, .va = bva, .owned_bo = rv_owned_buffer(b) };
+    us->gpu[us->n] = (struct mfcs_buffer){ .handle = bh, .va = bva, .owned_bo = rv_stable_buffer(b) };
     us->b[us->n++] = [b retain];
     return b;
 }
@@ -6426,7 +6457,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
             }
             rv_mirror_note(&mir, bb);
             b->buffers[i].handle = bh;
-            b->buffers[i].owned_bo = rv_owned_buffer(bb);
+            b->buffers[i].owned_bo = rv_stable_buffer(bb);
             b->buffers[i].va = bva;
             b->buffers[i].offset = (uint32_t)_boundOffs[i];
             b->buffers[i].size = _boundOffs[i] < bb->_length ? (uint32_t)(bb->_length - _boundOffs[i]) : 0;
@@ -6478,7 +6509,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
             mt->gen = rv_tex_gen(t);
             mt->owned_bo = rv_owned_texture(t);
             mt->gpu_clean = (uint8_t)rv_tex_is_gpu_clean(t);
-            mt->no_post_sync = gIsWindowServer ? 1 : 0;
+            mt->no_post_sync = (uint8_t)rv_tex_syncs_late(t);
         }
         if (t->_rvLevels > 1 && !(texMir & (1u << i))) {
             mt->levels = (uint32_t)t->_rvLevels;
@@ -6546,7 +6577,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
                         rv_cs_tex_writeback(t);
                         rv_tex_mark_cpu_wrote(t);
                     } else {
-                        rv_tex_mark_gpu_wrote(t, gIsWindowServer ? 1 : 0);
+                        rv_tex_mark_gpu_wrote(t, rv_tex_syncs_late(t));
                     }
                     if (gIsWindowServer && t->_contents) rv_cs_mark(t->_contents, 0);
                     if (gIsWindowServer && t->_viewOf && t->_viewOf->_contents) rv_cs_mark(t->_viewOf->_contents, 0);
@@ -9130,6 +9161,7 @@ static int gPectinPresentSeq = 0;
     PectinV3DComputeCommandEncoder *_tileCE;
 }
 - (void)rvResetDrawState;
+- (BOOL)rvQueues;   /* its passes can end before the GPU has done them */
 @end
 
 static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mir) {
@@ -9165,7 +9197,7 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
         mt->gen = rv_tex_gen(t);
         mt->owned_bo = rv_owned_texture(t);
         mt->gpu_clean = (uint8_t)rv_tex_is_gpu_clean(t);
-        mt->no_post_sync = gIsWindowServer ? 1 : 0;
+        mt->no_post_sync = (uint8_t)rv_tex_syncs_late(t);
     }
     /* a mipmapped texture's levels live in its own BO after level 0 */
     if (t->_rvLevels > 1 && !t->_parentBuf && !t->_iosurface && t->_boHandle) {
@@ -9345,6 +9377,11 @@ static const char *rv_app_attachment(struct mfrp_attachment *ma, id att, BOOL co
     return NULL;
 }
 
+/* Whether a pass that draws to t can end before the GPU has done it. The readers of a surface are told of its new
+ * contents when the pass ends, so the GPU must be done with those. */
+static BOOL rv_target_queues(PectinV3DTexture *t) {
+    return !t || (rv_tex_syncs_late(t) && !rv_tex_surface(t) && !rv_tex_root(t)->_parentBuf);
+}
 @implementation PectinV3DAppRenderEncoder
 PECTIN_APP_FALLBACK("render command encoder")
 - (void)rvUnsupported:(const char *)m { [self rvFail:m]; }
@@ -9485,7 +9522,8 @@ PECTIN_APP_FALLBACK("render command encoder")
         [self rvFail:"render pass: V3D back end unavailable"];
     } else {
         _pass = mfrp_pass_begin(&pd, err, sizeof(err));
-        if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_render, &_mir);
+        if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_split, &_mir);
+        if (_pass && [self rvQueues]) mfrp_enqueue(_pass, &_cb->_renderTicket);
         if (_pass && _visBuf) mfrp_pass_set_visibility(_pass, rv_buf_cpu(_visBuf), _visBuf->_length,
                                                             rv_msg_u(desc, @selector(visibilityResultType), 0) == 1 /* accumulate */);
         if (!_pass) {
@@ -9630,7 +9668,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
     rv_mirror_note(&_mir, b);
     _bufs[s][idx] = b;
     mb->handle = bh;
-    mb->owned_bo = rv_owned_buffer(b);
+    mb->owned_bo = rv_stable_buffer(b);
     mb->va = bva;
     mb->offset = (uint32_t)off;
     mb->size = off < b->_length ? (uint32_t)(b->_length - off) : 0;
@@ -9949,7 +9987,7 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
         uint32_t bh = 0, bva = 0;
         if (rv_buf_gpu(b, &bh, &bva)) rv_mirror_note(&_mir, b);
         dr.index.handle = bh;
-        dr.index.owned_bo = rv_owned_buffer(b);
+        dr.index.owned_bo = rv_stable_buffer(b);
         dr.index.va = bva;
         dr.index.offset = (uint32_t)ibo;
         dr.index.size = ibo < b->_length ? (uint32_t)(b->_length - ibo) : 0;
@@ -10088,7 +10126,8 @@ RV_TILE_SETTERS
         if (pd.color[i].pixel_format) pd.color[i].load = 1;   /* MTLLoadActionLoad */
     char err[360];
     _pass = mfrp_pass_begin(&pd, err, sizeof(err));
-    if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_render, &_mir);
+    if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_split, &_mir);
+    if (_pass && [self rvQueues]) mfrp_enqueue(_pass, &_cb->_renderTicket);
     if (!_pass) {
         char m[420];
         snprintf(m, sizeof(m), "render pass after the tile dispatch: %s", err);
@@ -10117,6 +10156,12 @@ RV_TILE_SETTERS
     [ce release];
     [view release];
 }
+- (BOOL)rvQueues {
+    BOOL queues = _cb != nil;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) queues &= rv_target_queues(_colorTexs[i]) && !_resolveTexs[i];
+    for (unsigned i = 0; i < 2; ++i) queues &= rv_target_queues(_zsTexs[i]);
+    return queues;
+}
 /* run the pass recorded so far (NO: it failed, with the reason recorded) */
 - (BOOL)rvRunPass {
     struct mfrp_pass *p = _pass;
@@ -10127,17 +10172,14 @@ RV_TILE_SETTERS
     uint64_t us = 0;
     /* the results are written when the pass ends: earlier work that uses the buffer has to be done */
     if (_visBuf) (void)rv_buf_cpu(_visBuf);
-    rv_mirror_prepare_render(&_mir);
+    rv_mirror_upload(&_mir);
     _mir.uploaded = 0;
     const double t0 = rv_host_seconds();
-    // Mirrors require CPU writeback now. A private target can keep the
+    // Stores to mirrors require CPU writeback now. A private target can keep the
     // tile lists, constants and texture copies alive until its last use.
     PectinV3DTexture *root = rv_tex_root(_colorTexs[0]);
-    BOOL surface = NO;   // its readers are told below, so the GPU must be done
-    for (unsigned i = 1; i < MFRP_MAX_RTS; ++i) surface |= rv_tex_surface(_colorTexs[i]) != NULL;
-    if (!_mir.n && !surface && !_visBuf && !mfrp_pass_writes_memory(p) && _cb && root && !root->_parentBuf && !root->_iosurface &&
-        !_resolveTexs[0] && _pd.color[0].store)
-        mfrp_enqueue(p, &_cb->_renderTicket);
+    // OpenGL gives every pass a buffer for occlusion counts. Only a pass that counts has to be done now.
+    if (mfrp_pass_writes_memory(p) || mfrp_pass_counts(p)) mfrp_enqueue(p, NULL);
     uint64_t stored;
     const BOOL writes = mfrp_pass_writes_memory(p) != 0;
     const int ok = rv_end_color_pass(p, root, &stored, &us, err, sizeof(err));
@@ -10156,16 +10198,16 @@ RV_TILE_SETTERS
             if (_pd.stencil.store && _zsTexs[1] != _zsTexs[0]) rv_attachment_writeback(_zsTexs[1]);
         }
         if (_pd.depth.store)
-            rv_tex_mark_gpu_wrote(_zsTexs[0], gIsWindowServer ? 1 : 0);
+            rv_tex_mark_gpu_wrote(_zsTexs[0], rv_tex_syncs_late(_zsTexs[0]));
         if (_pd.stencil.store && (!_pd.depth.store || _zsTexs[1] != _zsTexs[0]))
-            rv_tex_mark_gpu_wrote(_zsTexs[1], gIsWindowServer ? 1 : 0);
+            rv_tex_mark_gpu_wrote(_zsTexs[1], rv_tex_syncs_late(_zsTexs[1]));
         for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) {
             if (_colorTexs[i]) {
-                rv_tex_finish_gpu_draw(_colorTexs[i], gIsWindowServer ? 1 : 0, i ? ++gPectinTexGen : stored);
+                rv_tex_finish_gpu_draw(_colorTexs[i], rv_tex_syncs_late(_colorTexs[i]), i ? ++gPectinTexGen : stored);
                 rv_tex_damage_all(_colorTexs[i]);
             }
             if (_resolveTexs[i] && _pd.color[i].resolve)
-                rv_tex_mark_gpu_wrote(_resolveTexs[i], gIsWindowServer ? 1 : 0);
+                rv_tex_mark_gpu_wrote(_resolveTexs[i], rv_tex_syncs_late(_resolveTexs[i]));
         }
     }
     if (!ok) {
@@ -14693,7 +14735,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                 (uint32_t)dst->_height, (uint32_t)dst->_pitch, rv_sd_region});
         }
         if (!e->_airMir) e->_airMir = (struct rv_mirror_set *)calloc(1, sizeof(struct rv_mirror_set));
-        if (e->_airMir) mfrp_pass_set_prepare_split(e->_airPass, rv_mirror_prepare_render, e->_airMir);
+        if (e->_airMir) mfrp_pass_set_prepare_split(e->_airPass, rv_mirror_prepare_split, e->_airMir);
     }
     if (!mfrp_draw((struct mfrp_pass *)e->_airPass, &st, &dr, err, sizeof(err))) {
         /* not recorded; the pass's earlier draws stand */
