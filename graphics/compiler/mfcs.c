@@ -368,6 +368,7 @@ struct mfcs_pipeline {
    uint32_t nvariants;
    /* mfcs_pipeline_create_shared, under g_cs_share_lock */
    bool shared;
+   bool failed;                    /* a variant did not compile, maybe for lack of memory: nobody new gets it */
    uint32_t users;
    uint8_t digest[32];
    struct mfcs_pipeline *share_next;
@@ -655,7 +656,7 @@ static struct mfcs_pipeline *
 cs_share_take_locked(const uint8_t digest[32])
 {
    for (struct mfcs_pipeline **at = &g_cs_share, *p; (p = *at); at = &p->share_next) {
-      if (memcmp(p->digest, digest, sizeof(p->digest)))
+      if (memcmp(p->digest, digest, sizeof(p->digest)) || __atomic_load_n(&p->failed, __ATOMIC_RELAXED))
          continue;
       *at = p->share_next;
       p->share_next = g_cs_share;
@@ -673,7 +674,7 @@ cs_share_trim(unsigned keep)
    pthread_mutex_lock(&g_cs_share_lock);
    unsigned unused = 0;
    for (struct mfcs_pipeline **at = &g_cs_share, *p; (p = *at);) {
-      if (p->users || ++unused <= keep) {
+      if (p->users || (!__atomic_load_n(&p->failed, __ATOMIC_RELAXED) && ++unused <= keep)) {
          at = &p->share_next;
          continue;
       }
@@ -4993,6 +4994,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    const unsigned nboxes = cs_boxes(p, &key, wg, grid, box, err, err_size);
    pthread_mutex_unlock(&p->compile_lock);
    if (!nboxes) {
+      __atomic_store_n(&p->failed, true, __ATOMIC_RELAXED);
       if (!err[0])
          snprintf(err, err_size, "%s: out of memory", p->name);
       return 0;

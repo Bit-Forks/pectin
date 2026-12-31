@@ -31,6 +31,7 @@ static unsigned translated, compiled, passes, runs;
 static bool busy;   /* other threads work during the next translation or compile */
 static pthread_t same;
 static bool same_started;
+static bool no_memory;   /* the next compile fails */
 
 static void *
 dispatch(void *pipeline)
@@ -94,6 +95,12 @@ compile(struct mf_device *dev, nir_shader *s, uint32_t tex32, struct mf_compute_
       CHECK(same_started);
    }
    others_work("compiled");
+   if (no_memory) {
+      no_memory = false;
+      ralloc_free(s);
+      memset(cp, 0, sizeof(*cp));
+      return false;
+   }
    return mf_compute_compile(dev, s, tex32, cp, log);
 }
 
@@ -179,6 +186,20 @@ main(void)
    CHECK(g_cs_share == a && !a->share_next);
    dispatch(a);
    mfcs_pipeline_destroy(a);
+
+   /* One that failed to compile is not handed out again, as the next try may work. */
+   cs_share_trim(0);
+   struct mfcs_pipeline *bad = mfcs_pipeline_create_shared(module, module_size, "plain", 0, err, sizeof(err));
+   const struct mfcs_bindings bind = { .buffers = { { .handle = out->handle, .va = out->offset, .size = out->size } } };
+   const uint32_t groups[3] = { 2, 2, 1 }, threads[3] = { 8, 8, 1 };
+   no_memory = true;
+   CHECK(bad && !mfcs_dispatch(bad, &bind, groups, threads, NULL, err, sizeof(err)) && !no_memory);
+   struct mfcs_pipeline *good = mfcs_pipeline_create_shared(module, module_size, "plain", 0, err, sizeof(err));
+   CHECK(good && good != bad);
+   dispatch(good);
+   mfcs_pipeline_destroy(bad);
+   CHECK(g_cs_share == good && !good->share_next);
+   mfcs_pipeline_destroy(good);
 
    pthread_t many[4];
    for (unsigned i = 0; i < 4; ++i) CHECK(!pthread_create(&many[i], NULL, share, NULL));
