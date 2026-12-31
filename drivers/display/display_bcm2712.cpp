@@ -135,6 +135,7 @@ struct DisplayState {
     platform::UncachedDmaRegion cursor_memory{};
     cursor::Storage cursor_storage{};
     cursor::Snapshot pointer{};
+    int32_t refused_pointer = 0;   /* fb_lock: how wide it would have been */
     void *mfb_instance = nullptr;
     uint32_t mfb_display_id = 1u;
     ScanoutStorage scan1{};
@@ -2130,9 +2131,16 @@ static void submit_cursor(MfbUcState &client, const cursor::Update &update) noex
         const auto change = d.pointer.refresh(update, image);
         if (change != cursor::Snapshot::unchanged)
             commit_planes_locked(d, change == cursor::Snapshot::bitmap);
-    } else if (d.pointer.rect.width) {
-        d.pointer.rect = {};
-        commit_planes_locked(d);
+    } else {
+        if (update.surface && update.destination.width != d.refused_pointer) {
+            d.refused_pointer = update.destination.width;
+            klog("[pectin:display] pointer not shown: format 0x%x, %dx%d as %dx%d\n", format, update.source.width,
+                 update.source.height, update.destination.width, update.destination.height);
+        }
+        if (d.pointer.rect.width) {
+            d.pointer.rect = {};
+            commit_planes_locked(d);
+        }
     }
     kpi_IOLockUnlock(d.fb_lock);
     if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
