@@ -63,21 +63,34 @@ struct Measurement {
     }
 };
 
+// The least cooling an app can ask for: nothing below 76 °C, then a steady rise to full speed at 82 °C. It starts at a
+// level that is known to turn the fan and stays on until 71 °C.
+struct HeatGuard {
+    bool on{};
+    uint32_t update(uint32_t temp, uint32_t slowest) noexcept {
+        on = temp >= (on ? 71000u : 76000u);
+        if (!on) return 0;
+        if (temp >= 82000u) return 255;
+        return temp <= 76000u ? slowest : slowest + (temp - 76000u) * (255u - slowest) / 6000u;
+    }
+};
+
 struct Controller {
     Telemetry state{};
     Trips policy{};
+    HeatGuard guard{};
     Range range{};
     Measurement measurement{};
     Condition condition{};
     void *owner{};
     Point lower{}, upper{};
     uint32_t floor{}, boost{}, missed{}, zero_ticks{}, stable{};
-    bool hot{};
+    bool hot{}, chosen{}; // chosen: the owner has set a speed, which can be zero
 
     void release(void *client) noexcept {
         if (owner != client) return;
         owner = nullptr;
-        state.manual = false;
+        state.manual = chosen = false;
         state.requested_rpm = boost = 0;
     }
 
@@ -106,14 +119,16 @@ struct Controller {
             state.manual = true;
         } else {
             if (client != owner) return Result::Denied;
-            if (!value || value == UINT32_MAX) return Result::Invalid;
-            if (value < range.low.rpm) value = range.low.rpm;
+            if (value == UINT32_MAX) return Result::Invalid;
+            if (value && value < range.low.rpm) value = range.low.rpm;
             if (value > range.high.rpm) value = range.high.rpm;
-            if (state.requested_rpm == value) return Result::Success;
+            if (chosen && state.requested_rpm == value) return Result::Success;
+            chosen = true;
             state.requested_rpm = value;
             lower = range.low;
             upper = range.high;
-            if (value == upper.rpm) boost = upper.duty;
+            if (!value) boost = 0;
+            else if (value == upper.rpm) boost = upper.duty;
             else if (value == lower.rpm) boost = lower.duty;
             else boost = between(lower,upper,value);
         }
@@ -143,7 +158,9 @@ struct Controller {
         missed = 0;
         hot = mbox::clock_policy::Policy::throttled(hot,temp);
         if (!c.valid || hot || temp >= c.critical) return emergency(Condition::Emergency);
+        const auto least = guard.update(temp,Measurement::slowest(c));
         floor = policy.update(c,temp);
+        if (chosen) floor = least;
         if (!old || state.tach_rpm) zero_ticks = 0;
         else if (state.measured && ++zero_ticks >= 3) {
             if (measurement.phase == Measurement::Phase::Slow) measurement.phase = Measurement::Phase::Done;
@@ -158,9 +175,9 @@ struct Controller {
         if (measuring()) {
             if (old == measurement.duty(c)) measurement.sample(c,state.tach_rpm,range);
             if (measuring()) {
-                // Don't slow down below the curve on a hot board. Measure the slowest speed once it has cooled down.
+                // A hot board gets its cooling first. The slowest speed is measured once it has cooled down.
                 const auto wanted = measurement.duty(c);
-                state.duty = wanted > floor ? wanted : floor;
+                state.duty = wanted > least ? wanted : least;
                 return;
             }
         }

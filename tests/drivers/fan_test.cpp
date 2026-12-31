@@ -112,6 +112,20 @@ static void stats(const Config &c) {
     assert(speed(high+500) == Result::Success && fan.ctrl.state.requested_rpm == high);
     assert(speed(low-500) == Result::Success && fan.ctrl.state.requested_rpm == low);
     assert(speed(UINT32_MAX) == Result::Invalid);
+    // Slower than the curve, or off.
+    fan.run(c,62000,10);
+    assert(fan.ctrl.state.duty == 75);
+    assert(speed(0) == Result::Success);
+    fan.run(c,62000,10);
+    assert(fan.ctrl.state.manual && !fan.ctrl.state.duty && !fan.speed);
+    fan.run(c,76000,6);
+    assert(fan.ctrl.state.manual && fan.ctrl.state.duty == 75 && fan.speed);
+    fan.run(c,79000,2);
+    assert(fan.ctrl.state.duty == 165);
+    fan.run(c,72000,2);
+    assert(fan.ctrl.state.duty == 75);
+    fan.run(c,70000,6);
+    assert(!fan.ctrl.state.duty);
     assert(mode(0) == Result::Success && speed(0) == Result::Success);
     assert(!fan.ctrl.state.manual && !fan.ctrl.state.requested_rpm);
     fan.run(c,62000,10);
