@@ -506,6 +506,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     PectinV3DHeap *_rvHeap;
     NSUInteger _rvHeapOff;
     BOOL _rvNoMap, _rvAliasable;
+    uint8_t _storageMode;   /* MTLStorageMode, as asked for */
 }
 - (instancetype)initWithDevice:(PectinV3DDevice *)dev conn:(mach_port_t)conn length:(NSUInteger)len;
 - (instancetype)initWithDevice:(PectinV3DDevice *)dev conn:(mach_port_t)conn length:(NSUInteger)len noMap:(BOOL)noMap;
@@ -4251,7 +4252,8 @@ PECTIN_RESOLVE_FALLBACK
     rv_heap_release_range(_rvHeap, _rvHeapOff);
 }
 - (NSUInteger)allocatedSize { return _length; }
-- (NSUInteger)storageMode { return 0; }
+/* OpenGL sorts the buffers it uses again by this */
+- (NSUInteger)storageMode { return _storageMode; }
 - (NSUInteger)cpuCacheMode { return 0; }
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
@@ -5261,6 +5263,17 @@ PECTIN_RESOLVE_FALLBACK
 @implementation PectinV3DDepthStencilState
 PECTIN_RESOLVE_FALLBACK
 - (id)device { return _device; }
+/* OpenGL asks for every state it sets. The same answers as Apple's drivers give. */
+- (BOOL)writesDepth { return _depthWrite; }
+- (BOOL)readsDepth { return _depthWrite || (_depthCompare != 0 && _depthCompare != 7); }
+- (BOOL)writesStencil {
+    for (int f = 0; f < 2; ++f) if (_st[f][5] && (_st[f][1] || _st[f][2] || _st[f][3])) return YES;
+    return NO;
+}
+- (BOOL)readsStencil {
+    for (int f = 0; f < 2; ++f) if (_st[f][4] && _st[f][0] != 0 && _st[f][0] != 7) return YES;
+    return [self writesStencil];
+}
 @end
 
 @implementation PectinV3DSamplerState
@@ -5403,7 +5416,7 @@ static id rv_heap_buffer(PectinV3DHeap *h, NSUInteger length, BOOL placed, NSUIn
         b = [[PectinV3DBuffer alloc] init];
         b->_device = h->_device; b->_conn = back->_conn; b->_length = length ? length : 4;
         b->_boHandle = back->_boHandle; b->_gpuVa = back->_gpuVa + (uint32_t)off;
-        b->_rvHeap = [h retain]; b->_rvHeapOff = off;
+        b->_rvHeap = [h retain]; b->_rvHeapOff = off; b->_storageMode = (uint8_t)h->_storageMode;
         /* a new BO is zero; memory of a heap holds whatever was there, as Metal says */
     }
     rv_heap_unlock(&h->_lock);
@@ -13299,8 +13312,10 @@ static BOOL rv_known_caller(struct callers *callers, const void *address, int (*
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options {
     /* private storage (2 << 4): the app gets no pointer, so the CPU maps it only if the driver needs to */
-    return [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length
-                                               noMap:!gIsWindowServer && (options & 0xF0u) == 0x20u];
+    PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length
+                                                           noMap:!gIsWindowServer && (options & 0xF0u) == 0x20u];
+    if (b) b->_storageMode = (options >> 4) & 0xFu;
+    return b;
 }
 - (id)newBufferWithBytes:(const void *)ptr length:(NSUInteger)length options:(NSUInteger)options {
     PectinV3DBuffer *b = [self newBufferWithLength:length options:options];
