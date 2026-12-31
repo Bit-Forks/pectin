@@ -379,7 +379,7 @@ def main() -> None:
     # Fit the drivers in the fixed image budget. Header and discovery code
     # use -Oz, the V3D queue and the display use -Os, and block I/O keeps -O2.
     compact = {
-        "dsi_rp1.cpp", "v3d_service.cpp",
+        "dsi_rp1.cpp", "v3d_service.cpp", "hevc_service.cpp",
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_service.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
@@ -391,7 +391,7 @@ def main() -> None:
         "v3d71_hw.cpp",
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
-        "display_bcm2712.cpp", "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "display_bcm2712.cpp", "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
         "usb_host.cpp", "usb_device.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
