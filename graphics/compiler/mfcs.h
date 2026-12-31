@@ -91,7 +91,8 @@ struct mfcs_texture {
 
 #define MFCS_SWIZZLE_IDENTITY 0x05040302u
 enum { MFCS_TEX_2D = 0, MFCS_TEX_1D = 1, MFCS_TEX_1D_ARRAY = 2, MFCS_TEX_2D_ARRAY = 3, MFCS_TEX_3D = 4,
-       MFCS_TEX_CUBE = 5, MFCS_TEX_2D_MS = 6, MFCS_TEX_CUBE_ARRAY = 7 /* layers: 6 per cube */ };
+       MFCS_TEX_CUBE = 5, MFCS_TEX_2D_MS = 6, MFCS_TEX_CUBE_ARRAY = 7 /* layers: 6 per cube */,
+       MFCS_TEX_BUFFER = 8 /* texels of a buffer, one row */ };
 
 struct mfcs_sampler {
    uint8_t valid;

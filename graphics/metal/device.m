@@ -1628,14 +1628,14 @@ static BOOL pectin_tex_level(PectinV3DTexture *t, NSUInteger level, uint8_t **p,
 }
 /* Keep texture type values in sync with MFCS_TEX_*. */
 enum { RV_TEX_2D = 0, RV_TEX_1D = 1, RV_TEX_1D_ARRAY = 2, RV_TEX_2D_ARRAY = 3, RV_TEX_3D = 4, RV_TEX_CUBE = 5,
-       RV_TEX_2D_MS = 6 /* 4x */, RV_TEX_CUBE_ARRAY = 7 /* 6 images per cube */ };
+       RV_TEX_2D_MS = 6 /* 4x */, RV_TEX_CUBE_ARRAY = 7 /* 6 images per cube */, RV_TEX_BUFFER = 8 };
 static const char *rv_kind_name(uint8_t k) {
-    static const char *n[8] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array" };
-    return k < 8 ? n[k] : "unknown";
+    static const char *n[9] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array", "buffer" };
+    return k < 9 ? n[k] : "unknown";
 }
 static NSUInteger rv_kind_mtl(uint8_t k) {
-    static const NSUInteger m[8] = { 2u, 0u, 1u, 3u, 7u, 5u, 4u, 6u };   /* MTLTextureType */
-    return k < 8 ? m[k] : 2u;
+    static const NSUInteger m[9] = { 2u, 0u, 1u, 3u, 7u, 5u, 4u, 6u, 9u };   /* MTLTextureType */
+    return k < 9 ? m[k] : 2u;
 }
 /* A Stencil8 texture the driver allocated holds UIF S8 images (mfrp_s8_pitch), not rows. So does the
  * stencil of a Depth32Float_Stencil8 texture (rv_tex_zs_part). */
@@ -1692,7 +1692,7 @@ static void rv_tex_s8_move(PectinV3DTexture *t, NSUInteger level, NSUInteger x, 
 static BOOL rv_blocks_kind(NSUInteger pf, int kind) {
     return kind == RV_TEX_2D || kind == RV_TEX_CUBE || (!pectin_pvrtc(pf) && (kind == RV_TEX_2D_ARRAY || kind == RV_TEX_CUBE_ARRAY));
 }
-/* RV_TEX_* of a MTLTextureType; -1: multisample array, texture buffer or unknown */
+/* RV_TEX_* of a MTLTextureType; -1: multisample array or unknown */
 static int rv_mtl_kind(NSUInteger tt) {
     switch (tt) {
         case 0: return RV_TEX_1D;
@@ -1703,6 +1703,7 @@ static int rv_mtl_kind(NSUInteger tt) {
         case 5: return RV_TEX_CUBE;
         case 6: return RV_TEX_CUBE_ARRAY;
         case 7: return RV_TEX_3D;
+        case 9: return RV_TEX_BUFFER;
         default: return -1;
     }
 }
@@ -4255,6 +4256,8 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (NSUInteger)setPurgeableState:(NSUInteger)s { return s; }
+/* Whether the GPU is done with it: OpenGL then writes into it, else into a new one */
+- (BOOL)isComplete { return mfrp_resource_idle(_boHandle ? _boHandle : _mirHandle); }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
 - (id)newLinearTextureWithDescriptor:(id)desc offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
@@ -4268,11 +4271,13 @@ PECTIN_RESOLVE_FALLBACK
     if (!w) w = 1; if (!h) h = 1;
     NSUInteger bpp = pectin_bpp(pf);
     if (pectin_compressed(pf)) return nil; // no linear Metal buffer view
-    NSUInteger pitch = bpr ? bpr : ((w * bpp + 63) & ~63UL);
+    const BOOL texels = desc && [desc textureType] == 9u;   /* a texture buffer: one row, as long as its texels */
+    NSUInteger pitch = texels ? w * bpp : bpr ? bpr : ((w * bpp + 63) & ~63UL);
     rv_buf_cpu(self);
     PectinV3DTexture *tex = [[PectinV3DTexture alloc] init];
     tex->_device = _device; tex->_conn = _conn;
     tex->_width = w; tex->_height = h; tex->_pitch = pitch; tex->_pixelFormat = pf;
+    if (texels) tex->_rvKind = RV_TEX_BUFFER;
     tex->_bytesLen = (off < _length) ? (_length - off) : 0;
     if (_contents && off < _length && pitch * h <= tex->_bytesLen) {
         tex->_parentBuf = [self retain];
@@ -4557,8 +4562,9 @@ PECTIN_RESOLVE_FALLBACK
 - (BOOL)isComplete { return mfrp_resource_idle(_boHandle); }
 - (BOOL)isWriteComplete { return mfrp_resource_idle(_boHandle); }
 - (void)waitUntilComplete { mfrp_wait_resource(_boHandle); }
+- (uint32_t)swizzleKey { return _rvSwizzle ? _rvSwizzle : RV_SWIZZLE_IDENTITY; }
 - (RvSwizzleChannels)swizzle {
-    const uint32_t sw = _rvSwizzle ? _rvSwizzle : RV_SWIZZLE_IDENTITY;
+    const uint32_t sw = [self swizzleKey];
     const RvSwizzleChannels c = { (uint8_t)sw, (uint8_t)(sw >> 8), (uint8_t)(sw >> 16), (uint8_t)(sw >> 24) };
     return c;
 }
@@ -9558,6 +9564,9 @@ PECTIN_APP_FALLBACK("render command encoder")
 - (void)setCullMode:(NSUInteger)mode { _st.cull_mode = (uint8_t)mode; }
 - (void)setFrontFacingWinding:(NSUInteger)w { _st.winding = (uint8_t)w; }
 - (void)setTriangleFillMode:(NSUInteger)m { _st.fill_mode = (uint8_t)m; }
+/* OpenGL: the next draw clears all of the depth or stencil. A hint for Apple's GPUs. */
+- (void)setDepthCleared { }
+- (void)setStencilCleared { }
 /* OpenGL's settings (AppleMetalOpenGLRenderer) */
 - (void)setLineWidth:(float)w { _st.line_width = w; }
 - (void)setPointSize:(float)s { _st.point_size = s; }
@@ -12285,6 +12294,8 @@ static int pectin_present_timing_fd(void) {
     rv_tex_sync_for_cpu(capture);
     [self release];
 }
+/* Apple's driver holds the work back until the next -commit. OpenGL sends its uploads this way. */
+- (void)commitAndHold { [self commit]; }
 - (void)rvCommit {
     /* The job that draws the display's picture is queued behind the passes it depends on. Wait for them
      * here only if the CPU touches the picture, or if no such job is expected. */
@@ -13384,13 +13395,14 @@ static const char *rv_tex_desc_refusal(id desc, BOOL iosurface, char *buf, size_
  * MetalPerformanceShaders may retry refused temporary allocations indefinitely. */
 #define RV_MAX_TEX_DIM_2D 7680u
 #define RV_MAX_TEX_DIM_3D 2048u
+#define RV_MAX_TEX_BUFFER (1u << 28)   /* as on Apple's GPUs: the shader reads the texels as memory */
 #define RV_MAX_TEX_LAYERS 2048u
 static const char *rv_tex_size_refusal(id desc, char *buf, size_t n) {
     const NSUInteger tt = [desc respondsToSelector:@selector(textureType)] ? [desc textureType] : 2u;
     const NSUInteger w = [desc width], h = [desc height];
     const NSUInteger d = [desc respondsToSelector:@selector(depth)] ? [desc depth] : 1u;
     const NSUInteger al = [desc respondsToSelector:@selector(arrayLength)] ? [desc arrayLength] : 1u;
-    const NSUInteger lim = rv_mtl_kind(tt) == RV_TEX_3D ? RV_MAX_TEX_DIM_3D : tt == 2u || tt == 3u ? RV_MAX_TEX_DIM_2D : RV_MAX_TEX_DIM;
+    const NSUInteger lim = tt == 9u ? RV_MAX_TEX_BUFFER : rv_mtl_kind(tt) == RV_TEX_3D ? RV_MAX_TEX_DIM_3D : tt == 2u || tt == 3u ? RV_MAX_TEX_DIM_2D : RV_MAX_TEX_DIM;
     if (w > lim || h > lim || (rv_mtl_kind(tt) == RV_TEX_3D && d > lim))
         snprintf(buf, n, "above %lu texels per dimension (the largest texture V3D is known to handle)", (unsigned long)lim);
     else if (al > RV_MAX_TEX_LAYERS) snprintf(buf, n, "array length %lu above %u", (unsigned long)al, RV_MAX_TEX_LAYERS);
@@ -15085,7 +15097,7 @@ static void pectin_warn_stub_library(void) {
 - (NSUInteger)maxTextureDepth3D { return RV_MAX_TEX_DIM_3D; }
 - (NSUInteger)maxTextureDimensionCube { return RV_MAX_TEX_DIM; }
 - (NSUInteger)maxTextureLayers { return RV_MAX_TEX_LAYERS; }
-- (NSUInteger)maxTextureBufferWidth { return 65536; }
+- (NSUInteger)maxTextureBufferWidth { return RV_MAX_TEX_BUFFER; }
 /* Core Animation reads these limits when it creates a Metal context. */
 - (NSUInteger)maxColorAttachments { return MFRP_MAX_RTS; }
 - (NSUInteger)maxFragmentTextures { return MFCS_MAX_TEXTURES; }

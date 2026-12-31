@@ -696,6 +696,7 @@ struct mf_texture_binding {
    uint8_t max_aniso;
 };
 #define MF_MAX_DRAW_TEXTURES 24
+#define MF_MAX_VERTEX_BUFFERS 16   /* one for each of V3D's 16 vertex attributes */
 
 struct mf_draw {
    const struct mf_render_pipeline *pipeline;
@@ -756,8 +757,8 @@ struct mf_draw {
    uint32_t instance_count;       /* 0 or 1 -> single instance; > 1 -> instanced */
    uint32_t first_instance;
    /* optional multi-VB / typed attributes / instanced divisors (0 = vb[0], FLOAT, divisor 0) */
-   struct mf_vertex_buffer extra_vbs[4]; /* vb slots 1..4 */
-   uint8_t attr_vb[16];           /* 0 = draw->vb, 1..4 = extra_vbs[slot-1] */
+   struct mf_vertex_buffer extra_vbs[MF_MAX_VERTEX_BUFFERS - 1]; /* vb slots 1.. */
+   uint8_t attr_vb[16];           /* 0 = draw->vb, else extra_vbs[slot-1] */
    uint8_t attr_type[16];         /* enum mf_attr_type (0 = FLOAT) */
    uint32_t attr_divisor[16];     /* 0 = per-vertex, >0 = per-instance divisor */
    /* --- general passes ---

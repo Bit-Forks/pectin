@@ -1947,6 +1947,13 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
    return 1;
 }
 
+static const char *
+tex_kind_name(uint8_t kind)
+{
+   static const char *names[] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array", "buffer" };
+   return kind < ARRAY_SIZE(names) ? names[kind] : "unknown";
+}
+
 /* A texture's MTLTextureSwizzleChannels (mfcs_texture.swizzle) as the variant keys hold it:
  * 0 for none (0 or the identity), 0xffffffff for an invalid one (a channel value above 5). */
 /* Is a texture of type 'kind' (MFCS_TEX_*) what a function argument of type 'dim' (MF_AIR_TEX_*)
@@ -1954,7 +1961,6 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
 static bool
 tex_kind_ok(uint8_t dim, const struct mfcs_texture *tex, const char **want)
 {
-   static const char *names[] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array" };
    uint8_t k;
    switch (dim) {
    case MF_AIR_TEX_2D_MS: case MF_AIR_TEX_2D_MS_DEPTH: k = MFCS_TEX_2D_MS; break;
@@ -1964,21 +1970,15 @@ tex_kind_ok(uint8_t dim, const struct mfcs_texture *tex, const char **want)
    case MF_AIR_TEX_3D: k = MFCS_TEX_3D; break;
    case MF_AIR_TEX_CUBE: case MF_AIR_TEX_CUBE_DEPTH: k = MFCS_TEX_CUBE; break;
    case MF_AIR_TEX_CUBE_ARRAY: case MF_AIR_TEX_CUBE_ARRAY_DEPTH: k = MFCS_TEX_CUBE_ARRAY; break;
+   case MF_AIR_TEX_BUFFER: k = MFCS_TEX_BUFFER; break;
    default: k = MFCS_TEX_2D; break;
    }
-   *want = names[k];
+   *want = tex_kind_name(k);
    /* OpenCL's 1D images are 2D textures one row high */
    if (tex->height == 1 && ((k == MFCS_TEX_1D && tex->kind == MFCS_TEX_2D) ||
                             (k == MFCS_TEX_1D_ARRAY && tex->kind == MFCS_TEX_2D_ARRAY)))
       return true;
    return tex->kind == k;
-}
-
-static const char *
-tex_kind_name(uint8_t kind)
-{
-   static const char *names[] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array" };
-   return kind < 8 ? names[kind] : "unknown";
 }
 
 static uint32_t
@@ -10044,21 +10044,16 @@ rp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfr
       /* Metal restarts line and triangle strips at index 0xFFFF / 0xFFFFFFFF */
       d.primitive_restart = st->restart ? st->restart == 2 : dr->primitive == 2 || dr->primitive == 4;
    }
-   /* vertex attributes: Metal buffer slot -> vertex buffer slot (main + 4 extra) */
+   /* vertex attributes: Metal buffer slot -> vertex buffer slot. OpenGL on Metal binds a buffer for each attribute. */
    {
-      int slot_buf[5] = { -1, -1, -1, -1, -1 };
+      static_assert(MF_MAX_VERTEX_BUFFERS >= MFRP_MAX_ATTRS, "a buffer for each attribute");
+      int slot_buf[MF_MAX_VERTEX_BUFFERS];
+      memset(slot_buf, -1, sizeof(slot_buf));
       for (unsigned i = 0; i < p->nattrs; i++) {
          const unsigned bi = p->attr_buf[i];
-         int s = -1;
-         for (int k = 0; k < 5; k++)
-            if (slot_buf[k] == (int)bi || slot_buf[k] < 0) {
-               s = k;
-               break;
-            }
-         if (s < 0) {
-            snprintf(err, err_size, "%s: attributes from more than 5 vertex buffers", p->name);
-            goto out_free;
-         }
+         int s = 0;
+         while (slot_buf[s] != (int)bi && slot_buf[s] >= 0)
+            s++;
          const struct mfcs_buffer *bb = &st->vs.buffers[bi];
          struct mf_vertex_buffer *vb = s == 0 ? &d.vb : &d.extra_vbs[s - 1];
          if (slot_buf[s] < 0) {

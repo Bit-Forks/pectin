@@ -144,6 +144,35 @@ int main(void)
       mfrp_pipeline_destroy(p);
    }
    puts("PASS a constant vertex attribute reads one element for all vertices");
+   struct mfrp_pipeline_desc many = d;
+   many.vs_name = "buffers_vertex";
+   struct mf_bo *vb = mf_bo_create(&g_dev, 4096, "vertices"), *texels = mf_bo_create(&g_dev, 6000 * 16, "texels");
+   memset(&st.vs, 0, sizeof(st.vs));
+   for (unsigned i = 0; i < MFRP_MAX_ATTRS; ++i) {
+      many.attr[i] = (struct mfrp_vertex_attr){ .format = 31, .buffer = i };
+      many.layout[i] = (struct mfrp_vertex_layout){ .stride = 16, .step_function = 1, .step_rate = 1 };
+      st.vs.buffers[i] = (struct mfcs_buffer){ .handle = vb->handle, .va = vb->offset, .offset = i * 64, .size = 4096 };
+   }
+   st.vs.textures[0] = (struct mfcs_texture){ .handle = texels->handle, .va = texels->offset, .width = 6000, .height = 1,
+                                              .pitch = 6000 * 16, .pixel_format = 125, .kind = MFCS_TEX_BUFFER };
+   st.pipeline = p = mfrp_pipeline_create(&many, err, sizeof(err));
+   ps = p ? mfrp_pass_begin(&pd, err, sizeof(err)) : NULL;
+   if (!ps || !mfrp_draw(ps, &st, &draw, err, sizeof(err))) {
+      fprintf(stderr, "vertices from 16 buffers failed: %s\n", err);
+      return 1;
+   }
+   /* the record of each attribute starts with its address */
+   for (unsigned i = 0; i < MFRP_MAX_ATTRS; ++i) {
+      const uint32_t want = vb->offset + i * 64;
+      if (!memmem(ps->job.indirect.base, (const uint8_t *)ps->job.indirect.next - (const uint8_t *)ps->job.indirect.base,
+                  &want, sizeof(want))) {
+         fprintf(stderr, "attribute %u does not read its own buffer\n", i);
+         return 1;
+      }
+   }
+   rp_pass_free_locked(ps);
+   mfrp_pipeline_destroy(p);
+   puts("PASS vertices from 16 buffers and from a texture buffer of 6000 texels");
    d.vs_name = "packed_vertex";
    d.fs_name = "depth_fragment";
    d.depth_format = 252;

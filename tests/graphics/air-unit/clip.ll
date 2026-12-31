@@ -62,7 +62,31 @@ define <{ <4 x half>, float }> @depth_fragment() {
   ret <{ <4 x half>, float }> <{ <4 x half> zeroinitializer, float 0.25 }>
 }
 
-!air.vertex = !{!0, !11}
+; Each attribute has its own buffer, as OpenGL on Metal binds them, and a texture buffer holds more.
+declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), i32, i32)
+define <4 x float> @buffers_vertex(<4 x float> %a0, <4 x float> %a1, <4 x float> %a2, <4 x float> %a3, <4 x float> %a4, <4 x float> %a5, <4 x float> %a6, <4 x float> %a7, <4 x float> %a8, <4 x float> %a9, <4 x float> %a10, <4 x float> %a11, <4 x float> %a12, <4 x float> %a13, <4 x float> %a14, <4 x float> %a15, ptr addrspace(1) %t) {
+  %r = call { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1) %t, i32 5000, i32 0)
+  %s0 = extractvalue { <4 x float>, i8 } %r, 0
+  %s1 = fadd <4 x float> %s0, %a0
+  %s2 = fadd <4 x float> %s1, %a1
+  %s3 = fadd <4 x float> %s2, %a2
+  %s4 = fadd <4 x float> %s3, %a3
+  %s5 = fadd <4 x float> %s4, %a4
+  %s6 = fadd <4 x float> %s5, %a5
+  %s7 = fadd <4 x float> %s6, %a6
+  %s8 = fadd <4 x float> %s7, %a7
+  %s9 = fadd <4 x float> %s8, %a8
+  %s10 = fadd <4 x float> %s9, %a9
+  %s11 = fadd <4 x float> %s10, %a10
+  %s12 = fadd <4 x float> %s11, %a11
+  %s13 = fadd <4 x float> %s12, %a12
+  %s14 = fadd <4 x float> %s13, %a13
+  %s15 = fadd <4 x float> %s14, %a14
+  %s16 = fadd <4 x float> %s15, %a15
+  ret <4 x float> %s16
+}
+
+!air.vertex = !{!0, !11, !23}
 !0 = !{ptr @clip_vertex, !1, !4}
 !1 = !{!2, !3}
 !2 = !{!"air.position", !"air.arg_type_name", !"float4"}
@@ -88,3 +112,22 @@ define <{ <4 x half>, float }> @depth_fragment() {
 !20 = !{!21}
 !21 = !{i32 0, !"air.front_facing", !"air.arg_type_name", !"bool"}
 !22 = !{ptr @samples_fragment, !8, !20}
+!23 = !{ptr @buffers_vertex, !12, !24}
+!24 = !{!25, !26, !27, !28, !29, !30, !31, !32, !33, !34, !35, !36, !37, !38, !39, !40, !41}
+!25 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4"}
+!26 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4"}
+!27 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4"}
+!28 = !{i32 3, !"air.vertex_input", !"air.location_index", i32 3, i32 1, !"air.arg_type_name", !"float4"}
+!29 = !{i32 4, !"air.vertex_input", !"air.location_index", i32 4, i32 1, !"air.arg_type_name", !"float4"}
+!30 = !{i32 5, !"air.vertex_input", !"air.location_index", i32 5, i32 1, !"air.arg_type_name", !"float4"}
+!31 = !{i32 6, !"air.vertex_input", !"air.location_index", i32 6, i32 1, !"air.arg_type_name", !"float4"}
+!32 = !{i32 7, !"air.vertex_input", !"air.location_index", i32 7, i32 1, !"air.arg_type_name", !"float4"}
+!33 = !{i32 8, !"air.vertex_input", !"air.location_index", i32 8, i32 1, !"air.arg_type_name", !"float4"}
+!34 = !{i32 9, !"air.vertex_input", !"air.location_index", i32 9, i32 1, !"air.arg_type_name", !"float4"}
+!35 = !{i32 10, !"air.vertex_input", !"air.location_index", i32 10, i32 1, !"air.arg_type_name", !"float4"}
+!36 = !{i32 11, !"air.vertex_input", !"air.location_index", i32 11, i32 1, !"air.arg_type_name", !"float4"}
+!37 = !{i32 12, !"air.vertex_input", !"air.location_index", i32 12, i32 1, !"air.arg_type_name", !"float4"}
+!38 = !{i32 13, !"air.vertex_input", !"air.location_index", i32 13, i32 1, !"air.arg_type_name", !"float4"}
+!39 = !{i32 14, !"air.vertex_input", !"air.location_index", i32 14, i32 1, !"air.arg_type_name", !"float4"}
+!40 = !{i32 15, !"air.vertex_input", !"air.location_index", i32 15, i32 1, !"air.arg_type_name", !"float4"}
+!41 = !{i32 16, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture_buffer<float, read>"}
