@@ -12878,16 +12878,75 @@ static id rv_addon_device(const char *symbol, mach_port_t port) {
     return make ? make(port) : nil;
 }
 
-/* The kernel announces a scaler that processes HDR, without which QuartzCore offers no HDR modes, but nothing
- * can use it. QuartzCore's own setting makes it adapt HDR videos on the GPU. */
-static void rv_hdr_videos_on_gpu(void) {
+/* The kernel announces a scaler that processes HDR, without which QuartzCore offers no HDR modes, but nothing can use
+ * it: WindowServer aborts when it opens the scaler to copy a mirrored display's picture. With an add-on the kernel
+ * announces none. QuartzCore's own settings make it adapt HDR videos and copy these pictures on the GPU. */
+static void (*rv_set_option)(unsigned, unsigned);
+/* The GPU copies for a display only if QuartzCore scales the picture itself. That would also keep videos that need
+ * scaling off the display's own planes, so it is on only while displays are mirrored.
+ * FIXME: QuartzCore ties a framebuffer to the display that first uses it on the GPU, and stops WindowServer when
+ * another one draws into it. A display that was shown on another one can therefore not show another one later,
+ * unless its framebuffers were replaced in between, for example by a new resolution. A virtual display that shows
+ * another one still opens the scaler, which also stops WindowServer. */
+enum { rv_option_no_display_scaling = 195 };
+@interface NSObject (PectinMirroring)
++ (id)serverIfRunning;
+- (id)displays;
+- (id)clones;
+@end
+typedef void (*rv_clone_fn)(id, SEL, id);
+typedef void (*rv_add_clone_fn)(id, SEL, id, id);
+static rv_add_clone_fn rv_add_clone;
+static rv_clone_fn rv_remove_clone;
+static void (*rv_remove_clones)(id, SEL);
+static void rv_mirroring_changed(void) {
+    id displays = [[objc_getClass("CAWindowServer") serverIfRunning] displays];
+    unsigned mirrored = 0;
+    for (NSUInteger i = 0, n = [displays count]; i < n && !mirrored; ++i) mirrored = [[[displays objectAtIndexedSubscript:i] clones] count] != 0;
+    rv_set_option(rv_option_no_display_scaling, mirrored);
+}
+static void rv_display_add_clone(id display, SEL cmd, id clone, id options) {
+    rv_set_option(rv_option_no_display_scaling, 1);   /* before the first picture is copied */
+    rv_add_clone(display, cmd, clone, options);
+}
+static void rv_display_remove_clone(id display, SEL cmd, id clone) {
+    rv_remove_clone(display, cmd, clone);
+    rv_mirroring_changed();
+}
+static void rv_display_remove_clones(id display, SEL cmd) {
+    rv_remove_clones(display, cmd);
+    rv_mirroring_changed();
+}
+static void rv_mirror_on_gpu(const char *(*option)(unsigned)) {
+    const unsigned copies = 183;
+    const char *a = option(copies), *b = option(rv_option_no_display_scaling);
+    id display = objc_getClass("CAWindowServerDisplay");
+    void *add = display ? class_getInstanceMethod(display, @selector(addClone:options:)) : NULL;
+    void *remove = display ? class_getInstanceMethod(display, @selector(removeClone:)) : NULL;
+    void *removeAll = display ? class_getInstanceMethod(display, @selector(removeAllClones)) : NULL;
+    if (!a || strcmp(a, "CA_FORCE_COPY_SURFACE_GPU") || !b || strcmp(b, "CA_DISABLE_DISPLAY_SCALING") ||
+        !add || !remove || !removeAll) {
+        pectin_public_log("QuartzCore has no setting for mirroring on the GPU");
+        return;
+    }
+    rv_set_option(copies, 1);
+    rv_add_clone = (rv_add_clone_fn)method_getImplementation(add);
+    rv_remove_clone = (rv_clone_fn)method_getImplementation(remove);
+    rv_remove_clones = (void (*)(id, SEL))method_getImplementation(removeAll);
+    method_setImplementation(add, (void *)rv_display_add_clone);
+    method_setImplementation(remove, (void *)rv_display_remove_clone);
+    method_setImplementation(removeAll, (void *)rv_display_remove_clones);
+}
+static void rv_scale_on_gpu(void) {
     static int done;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
     const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
     const char *(*value)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugValueEnvVariableName");
-    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
     void (*setValue)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugValue");
-    if (!option || !value || !setOption || !setValue) return;
+    rv_set_option = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    if (!option || !value || !rv_set_option || !setValue) return;
+    const char *prog = getprogname();
+    if (prog && !strcmp(prog, "WindowServer")) rv_mirror_on_gpu(option);
     const unsigned forced = 62, which = 65, gpu = 2;
     const char *a = option(forced), *b = value(which);
     if (!a || strcmp(a, "CA_FORCE_PREFERRED_TONEMAP_ACCELERATOR") || !b || strcmp(b, "CA_PREFERRED_TONEMAP_ACCELERATOR")) {
@@ -12895,7 +12954,7 @@ static void rv_hdr_videos_on_gpu(void) {
         return;
     }
     setValue(which, gpu);
-    setOption(forced, 1);
+    rv_set_option(forced, 1);
 }
 
 @implementation PectinV3DDevice
@@ -12903,7 +12962,7 @@ PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port options:(uint64_t)opts {
     (void)opts;
-    rv_hdr_videos_on_gpu();
+    rv_scale_on_gpu();
     const char *prog = getprogname();
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
