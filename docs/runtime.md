@@ -247,6 +247,10 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 - **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Without the relay, the Pi 5 and Pi 500+ stayed up with all four cores and the disk busy. The CM5 is untested. A board that loses interrupts has no fallback.
 - **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
 
+### Dispatch queues
+
+Pectin fixes a bug in Apple’s kernel that can stop any app. When a thread waits in `dispatch_sync()`, macOS 27 may guess which thread runs the queue. Apple’s kernel takes that guess even if it has already asked for a thread to run the queue. That thread then gets no work, and the queue can stop for good. The [kernel patch](../kernel/patch.py) (`apply_workloop_guess`) ignores the guess in this case, so only the priority that the waiting thread would pass on is lost. [lost_request.c](../tests/pi/lost_request.c) and [sync_race.c](../tests/pi/sync_race.c) show the bug, also on a Mac.
+
 ### NVRAM
 
 macOS keeps a few settings outside its volumes, such as Lockdown Mode and what the `nvram` command sets. A Mac has a flash chip for them. **On the Pi they are in `BOOT/nvram.bin`**, so they stay with the drive when it moves to another board.
