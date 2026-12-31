@@ -4,11 +4,14 @@ suite (`pi5_kext`) into macOS 27.2.1 `vma2_arm64_e.img`.
 
 Memory placement inside Apple's Xsan file system (acfs), which host_kext.py puts out of service:
   - RX (.text)          : 0xfffffe0009a50000 .. 0xfffffe0009ae1830 (582 KiB max, up to acfs's start function)
-  - RX of TAIL_SOURCES  : 0xfffffe0009ae1cc0 .. 0xfffffe0009ae4000 (  9 KiB max, after acfs's stop function)
+  - Tail (.text_tail)   : 0xfffffe0009ae1cc0 .. 0xfffffe0009ae4000 (  9 KiB max, after acfs's stop function)
   - EL1 support         : 0xfffffe0009ae4000 .. 0xfffffe0009ae8000 ( 16 KiB, translation/el1.py)
   - Add-on slot         : 0xfffffe0009ae8000 .. 0xfffffe0009af8000 ( 64 KiB, addon_slot.h)
   - RO (.rodata)        : 0xfffffe0009af8000 .. 0xfffffe0009b20774 (161 KiB max, up to acfs's import stubs)
+    and .text_rest        in the same area, after the constants
   - RW (.data + .bss)   : 0xfffffe000adfc000 .. 0xfffffe000ae0d404 ( 69 KiB max, acfs's zeroed data)
+
+The linker places each function in the first area with room: RX, then behind the constants, then the tail.
 
 Single-instruction hook in bsd_init:
   - 0xfffffe000a474e8c: `bl _IOFindBSDRoot` -> `bl pectin_find_bsd_root`
@@ -31,12 +34,14 @@ from kernel.translation.el1 import KEPT_SITES_VA, SHIM_REGION, SHIM_VA, VIRT_BAS
 # Page aligned, so that no section's alignment moves its start.
 KEXT_RX_VA = 0xfffffe0009a50000
 KEXT_RX_MAX = 0x91830  # up to acfs's start function, which XNU still calls
-# The rest of acfs's code up to the EL1 support. In 26B131 only acfs itself branches to it. The other kexts point there
-# in three imports of acfsctl, which host_kext.py stops from starting.
+# The rest of acfs's code up to the EL1 support, the last place for code. In 26B131 only acfs itself branches to it.
+# The other kexts point there in three imports of acfsctl, which host_kext.py stops from starting.
 KEXT_TAIL_VA = 0xfffffe0009ae1cc0
 KEXT_TAIL_MAX = SHIM_VA - KEXT_TAIL_VA
+# Constants, and code behind them. All of this is executable, as it is part of acfs's code.
 KEXT_RO_VA = 0xfffffe0009af8000
 KEXT_RO_MAX = 0x28774  # up to acfs's import stubs
+CODE_AREAS = ((KEXT_RX_VA, KEXT_RX_MAX), (KEXT_RO_VA, KEXT_RO_MAX), (KEXT_TAIL_VA, KEXT_TAIL_MAX))
 KEXT_RW_VA = KEPT_SITES_VA
 KEXT_RW_MAX = 0x11404  # up to the end of acfs's __bss
 HOOK_BL_VA = 0xfffffe000a474e8c
@@ -55,9 +60,13 @@ def empty_addon_slot() -> bytes:
     return struct.pack("<16sII", b"PI5 ADDON SLOT 1", ADDON_SLOT_BYTES, 0).ljust(ADDON_SLOT_BYTES, b"\0")
 
 
-# These go to KEXT_TAIL_VA. No function that replaces one of Apple's can be among them.
-TAIL_SOURCES = ("panic_log.cpp", "act_led.cpp", "cpu_report.cpp", "watchdog_service.cpp", "power_supply.cpp",
-                "hevc_bus.cpp", "hevc_irq_bus.cpp", "hevc_layout.c")
+def branches_to_driver(insn: int, source: int, *, link: bool = False) -> bool:
+    """Whether an earlier injection put this branch at `source`."""
+    if insn & 0xfc000000 != (0x94000000 if link else 0x14000000):
+        return False
+    target = source + (((insn & 0x3ffffff) ^ 0x2000000) - 0x2000000) * 4
+    return any(start <= target < start + size for start, size in CODE_AREAS)
+
 
 SOURCES = [
     "vc_mailbox.cpp",
@@ -407,13 +416,12 @@ def main() -> None:
         subprocess.run([*unit_flags, *opt, "-c", str(units[src_name]), "-o", str(obj)], check=True)
         objs.append(obj)
 
-    # 3. Link at the exact addresses inside acfs, in ascending order
+    # 3. Link into the areas inside acfs. A function that no longer fits in one moves on to the next.
     ld_path = build / "pi5_kext.ld"
     native_link = "".join(
         f'INCLUDE "{build / f"wifi_native_{name}_addrs.ld"}"\n' for name in ("boot", "wcl")
     ) if native_wifi else ""
     usb_hooks = {p.hook for p in apple_usb.BRANCH_PATCHES} | {p.wrapper for p in apple_usb.GOT_PATCHES}
-    tail = " ".join(f"*/{Path(name).stem}.o" for name in TAIL_SOURCES)
     ld_path.write_text(f"""
 INCLUDE "{build / 'vma2_kpi_addrs.ld'}"
 INCLUDE "{build / 'nvstore_kpi_addrs.ld'}"
@@ -423,35 +431,39 @@ INCLUDE "{build / 'pwrbtn_kpi_addrs.ld'}"
 EXTERN({" ".join(sorted(usb_hooks))})
 ENTRY(pectin_find_bsd_root)
 pectin_addon_slot = {ADDON_SLOT_VA:#x};
+MEMORY {{
+  rx : ORIGIN = {KEXT_RX_VA:#x}, LENGTH = {KEXT_RX_MAX:#x}
+  ro : ORIGIN = {KEXT_RO_VA:#x}, LENGTH = {KEXT_RO_MAX:#x}
+  tail : ORIGIN = {KEXT_TAIL_VA:#x}, LENGTH = {KEXT_TAIL_MAX:#x}
+  rw : ORIGIN = {KEXT_RW_VA:#x}, LENGTH = {KEXT_RW_MAX:#x}
+}}
 SECTIONS {{
-  . = {KEXT_RX_VA:#x};
-  .text : ALIGN(16) {{
-    *(EXCLUDE_FILE({tail}) .text.startup* EXCLUDE_FILE({tail}) .text*)
-  }}
-  _rx_end = .;
+  .text : ALIGN(16) {{ *(.text*) }} >rx
 
-  . = {KEXT_TAIL_VA:#x};
-  .text_tail : ALIGN(16) {{ *(.text*) }}
-  _tail_end = .;
-
-  . = {KEXT_RO_VA:#x};
   .rodata : ALIGN(16) {{
     KEEP(*(.rodata.apple_usb_msi_frame))
     *(.rodata*)
-  }}
-  _ro_end = .;
+  }} >ro
+  .text_rest : ALIGN(16) {{
+    _rest_start = .;
+    *(.text*)
+  }} >ro
 
-  . = {KEXT_RW_VA:#x};
   .data : ALIGN(16) {{
     pectin_kept_sites = .;
     QUAD(0)
     *(.data*)
-  }}
+  }} >rw
   .bss : ALIGN(16) {{
     *(.bss*)
     *(COMMON)
-  }}
+  }} >rw
   _rw_end = .;
+
+  .text_tail : ALIGN(16) {{
+    _tail_start = .;
+    *(.text*)
+  }} >tail
 
   /DISCARD/ : {{ *(.comment) *(.note*) *(.eh_frame*) *(.ARM*) }}
 }}
@@ -460,34 +472,22 @@ SECTIONS {{
     elf_name = "pi5_kext_SYNTHETIC_DO_NOT_DEPLOY.elf" if args.synthetic_kpi else "pi5_kext.elf"
     elf_path = build / elf_name
     subprocess.run(
-        ["ld.lld", "-T", str(ld_path), "--gc-sections", "-z", "max-page-size=16384",
+        ["ld.lld", "-T", str(ld_path), "--gc-sections", "--enable-non-contiguous-regions",
+         "-z", "max-page-size=16384",
          "-u", "pectin_hv_vmm_present_hook",
          *[str(o) for o in objs], "-o", str(elf_path)],
         check=True,
     )
 
-    # 4. Extract RO, RX and RW payloads and verify symbol & size invariants
-    ro_bin = build / ("pi5_kext_ro.synthetic.tmp" if args.synthetic_kpi else "pi5_kext_ro.bin")
-    rx_bin = build / ("pi5_kext_rx.synthetic.tmp" if args.synthetic_kpi else "pi5_kext_rx.bin")
-    rw_bin = build / ("pi5_kext_rw.synthetic.tmp" if args.synthetic_kpi else "pi5_kext_rw.bin")
-    subprocess.run(
-        ["llvm-objcopy", "-O", "binary", "-j", ".rodata", str(elf_path), str(ro_bin)],
-        check=True,
-    )
-    subprocess.run(
-        ["llvm-objcopy", "-O", "binary", "-j", ".text", str(elf_path), str(rx_bin)],
-        check=True,
-    )
-    subprocess.run(
-        ["llvm-objcopy", "-O", "binary", "-j", ".data", str(elf_path), str(rw_bin)],
-        check=True,
-    )
-
-    tail_bin = rx_bin.with_name(rx_bin.name.replace("_rx", "_tail"))
-    subprocess.run(
-        ["llvm-objcopy", "-O", "binary", "-j", ".text_tail", str(elf_path), str(tail_bin)],
-        check=True,
-    )
+    # 4. Extract the payloads
+    payloads: dict[str, bytes] = {}
+    for name, section in (("rx", ".text"), ("ro", ".rodata"), ("rest", ".text_rest"),
+                          ("tail", ".text_tail"), ("rw", ".data")):
+        payload = build / f"pi5_kext_{name}{'.synthetic.tmp' if args.synthetic_kpi else '.bin'}"
+        subprocess.run(["llvm-objcopy", "-O", "binary", "-j", section, str(elf_path), str(payload)], check=True)
+        payloads[name] = payload.read_bytes()
+        if args.synthetic_kpi:
+            payload.unlink()
 
     nm_out = subprocess.check_output(["llvm-nm", str(elf_path)], text=True)
     syms: dict[str, int] = {}
@@ -499,59 +499,37 @@ SECTIONS {{
             except ValueError:
                 pass
 
-    ro_bytes = ro_bin.read_bytes()
-    rx_bytes = rx_bin.read_bytes()
-    rw_bytes = rw_bin.read_bytes()
-    tail_bytes = tail_bin.read_bytes()
-    if args.synthetic_kpi:
-        ro_bin.unlink(missing_ok=True)
-        rx_bin.unlink(missing_ok=True)
-        rw_bin.unlink(missing_ok=True)
-        tail_bin.unlink(missing_ok=True)
-    ro_span = syms["_ro_end"] - KEXT_RO_VA
-    rx_span = syms["_rx_end"] - KEXT_RX_VA
+    rest_va, tail_va = syms["_rest_start"], syms["_tail_start"]
     rw_span = syms["_rw_end"] - KEXT_RW_VA
+    code_room = (KEXT_RX_MAX - len(payloads["rx"])
+                 + KEXT_RO_VA + KEXT_RO_MAX - rest_va - len(payloads["rest"])
+                 + KEXT_TAIL_VA + KEXT_TAIL_MAX - tail_va - len(payloads["tail"]))
     entry_va = syms["pectin_find_bsd_root"]
     vmm_hook_va = syms["pectin_hv_vmm_present_hook"]
 
-    assert len(ro_bytes) <= KEXT_RO_MAX and ro_span <= KEXT_RO_MAX, (
-        f"RO overflow: {ro_span:#x} > {KEXT_RO_MAX:#x}"
-    )
-    assert 0 < len(rx_bytes) <= KEXT_RX_MAX and rx_span <= KEXT_RX_MAX, (
-        f"RX overflow: {rx_span:#x} > {KEXT_RX_MAX:#x}"
-    )
-    assert len(tail_bytes) <= KEXT_TAIL_MAX, f"RX tail overflow: {len(tail_bytes):#x} > {KEXT_TAIL_MAX:#x}"
-    assert rw_span <= KEXT_RW_MAX, f"RW overflow: {rw_span:#x} > {KEXT_RW_MAX:#x}"
-
     print(
-        f"[pectin:kext] Built clean C++20 suite: RX={len(rx_bytes)}B @ {KEXT_RX_VA:#x} + "
-        f"{len(tail_bytes)}B @ {KEXT_TAIL_VA:#x} | "
-        f"RO={len(ro_bytes)}B @ {KEXT_RO_VA:#x} | "
-        f"RW(data+bss)={rw_span}B ({len(rw_bytes)}B init) @ {KEXT_RW_VA:#x} | "
+        f"[pectin:kext] Built clean C++20 suite: RX={len(payloads['rx'])}B @ {KEXT_RX_VA:#x} + "
+        f"{len(payloads['rest'])}B @ {rest_va:#x} + {len(payloads['tail'])}B @ {tail_va:#x}, "
+        f"room for {code_room}B more | "
+        f"RO={len(payloads['ro'])}B @ {KEXT_RO_VA:#x} | "
+        f"RW(data+bss)={rw_span}B ({len(payloads['rw'])}B init) @ {KEXT_RW_VA:#x} | "
         f"entry={entry_va:#x}"
     )
     if args.compile_only:
         return
 
-    # 5. Inject RO+RX payloads, zero+write RW payload, and patch bsd_init BL -> entry
+    # 5. Inject the payloads, zeroing .bss, and patch bsd_init BL -> entry
     kc = bytearray(args.kc_in.read_bytes())
     host_kext.retire(kc)
 
-    ro_off = KEXT_RO_VA - VIRT_BASE
-    if ro_bytes:
-        kc[ro_off : ro_off + len(ro_bytes)] = ro_bytes
-    slot_off = ADDON_SLOT_VA - VIRT_BASE
-    kc[slot_off : slot_off + ADDON_SLOT_BYTES] = empty_addon_slot()
-
-    rx_off = KEXT_RX_VA - VIRT_BASE
-    kc[rx_off : rx_off + len(rx_bytes)] = rx_bytes
-    tail_off = KEXT_TAIL_VA - VIRT_BASE
-    kc[tail_off : tail_off + len(tail_bytes)] = tail_bytes
-
     rw_off = KEXT_RW_VA - VIRT_BASE
     kc[rw_off : rw_off + rw_span] = b"\x00" * rw_span
-    if rw_bytes:
-        kc[rw_off : rw_off + len(rw_bytes)] = rw_bytes
+    slot_off = ADDON_SLOT_VA - VIRT_BASE
+    kc[slot_off : slot_off + ADDON_SLOT_BYTES] = empty_addon_slot()
+    for name, address in (("rx", KEXT_RX_VA), ("ro", KEXT_RO_VA), ("rest", rest_va),
+                          ("tail", tail_va), ("rw", KEXT_RW_VA)):
+        offset = address - VIRT_BASE
+        kc[offset : offset + len(payloads[name])] = payloads[name]
 
     # Persistent xART/EAN store: AppleNVMeEAN::ean* -> nvstore_ean.cpp.
     # Stock AppleVirtualPlatformXART::initialize_key/load/save stay intact.
@@ -561,13 +539,8 @@ SECTIONS {{
         off = fn_va - VIRT_BASE
         insn0, insn1 = struct.unpack_from("<II", kc, off)
         new_b = branch(fn_va + 4, target)
-        already = False  # a `b` into the kext region from an earlier injection is fine to replace
-        if (insn1 & 0xfc000000) == 0x14000000:
-            imm26 = insn1 & 0x3ffffff
-            if imm26 & (1 << 25):
-                imm26 -= (1 << 26)
-            already = KEXT_RX_VA <= fn_va + 4 + (imm26 << 2) < KEXT_RX_VA + KEXT_RX_MAX
-        if insn0 != BTI_C or (insn1 != PACIBSP and not already):
+        # A `b` into the driver from an earlier injection is fine to replace.
+        if insn0 != BTI_C or (insn1 != PACIBSP and not branches_to_driver(insn1, fn_va + 4)):
             raise RuntimeError(f"Unexpected prologue at {kc_name} {fn_va:#x}: {insn0:#010x} {insn1:#010x}")
         struct.pack_into("<I", kc, off + 4, new_b)
         print(f"[pectin:kext] nvstore redirect {kc_name} @ {fn_va + 4:#x} -> {kext_fn} {target:#x}")
@@ -575,28 +548,14 @@ SECTIONS {{
     hook_off = HOOK_BL_VA - VIRT_BASE
     cur_insn = struct.unpack_from("<I", kc, hook_off)[0]
     new_insn = branch(HOOK_BL_VA, entry_va, link=True)
-    cur_is_kext_bl = False
-    if (cur_insn & 0xfc000000) == 0x94000000:
-        imm26 = cur_insn & 0x3ffffff
-        if imm26 & (1 << 25):
-            imm26 -= (1 << 26)
-        cur_target = HOOK_BL_VA + (imm26 << 2)
-        cur_is_kext_bl = (KEXT_RX_VA <= cur_target < KEXT_RX_VA + KEXT_RX_MAX)
-    if cur_insn not in (HOOK_EXPECTED_INSN, new_insn) and not cur_is_kext_bl:
+    if cur_insn not in (HOOK_EXPECTED_INSN, new_insn) and not branches_to_driver(cur_insn, HOOK_BL_VA, link=True):
         raise RuntimeError(f"Unexpected instruction at {HOOK_BL_VA:#x}: {cur_insn:#010x}")
     struct.pack_into("<I", kc, hook_off, new_insn)
 
     vmm_off = VMM_HOOK_VA - VIRT_BASE
     cur_vmm = struct.unpack_from("<I", kc, vmm_off)[0]
     new_vmm = branch(VMM_HOOK_VA, vmm_hook_va)
-    cur_is_kext_b = False
-    if (cur_vmm & 0xfc000000) == 0x14000000:
-        imm26 = cur_vmm & 0x3ffffff
-        if imm26 & (1 << 25):
-            imm26 -= (1 << 26)
-        cur_target = VMM_HOOK_VA + (imm26 << 2)
-        cur_is_kext_b = (KEXT_RX_VA <= cur_target < KEXT_RX_VA + KEXT_RX_MAX)
-    if cur_vmm not in (VMM_HOOK_EXPECTED_INSN, new_vmm) and not cur_is_kext_b:
+    if cur_vmm not in (VMM_HOOK_EXPECTED_INSN, new_vmm) and not branches_to_driver(cur_vmm, VMM_HOOK_VA):
         raise RuntimeError(f"Unexpected instruction at {VMM_HOOK_VA:#x}: {cur_vmm:#010x}")
     struct.pack_into("<I", kc, vmm_off, new_vmm)
 
