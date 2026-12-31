@@ -229,7 +229,7 @@ This identity changes how the desktop is drawn.
 - **Scaled modes.** A desktop smaller than the output is drawn straight into the display's back buffer, as one at full size is. The display hardware scales it. A surface larger than the output is still copied.
 - **Cursor.** The display driver publishes a dedicated cursor plane, as Apple silicon does, and one layer for the desktop.
 - **Color.** The desktop is composited with 8 bits per channel instead of half-float, and extended-range content is clipped when drawn.
-- **HDR.** On an HDR10 display, System Settings > Displays offers High Dynamic Range. It is off by default. When it is on, the desktop is drawn in half-float, and the GPU converts it to the 10-bit HDR10 signal. The modes must fit HDMI's 600 MHz at 10 bits, such as 2560x1440 at 60 Hz, but not 4K at 60 Hz.
+- **HDR.** On an HDR10 display, System Settings > Displays offers High Dynamic Range. It is off by default. When it is on, the desktop is drawn in half-float, and the GPU converts it to the 10-bit HDR10 signal. 10-bit RGB fits through HDMI's 600 MHz up to modes such as 2560x1440 at 60 Hz. Above that, as in 4K at 60 Hz, it goes out as YCbCr 4:2:2 if the display takes it, which has half the horizontal color detail: thin colored text is softer.
 - **Night Shift and Color Filters.** The color matrices of a display are part of the GPU’s [conversion for it](displays.md#night-shift-and-color-filters).
 
 **Set the compression preference on an existing drive before its first start with a kernel that includes this change.** Run this on the Pi while the old kernel is active. It has no effect there.

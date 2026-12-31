@@ -24,6 +24,7 @@
 #include "text_console.hpp"
 #include "display_firmware_scanout.hpp"
 #include "hdmi_kms_bcm2712.hpp"
+#include "hdr_offer.hpp"
 #include "receiver_gate.hpp"
 #include "bcm2712_resources.hpp"
 #include "hdmi_audio_bcm2712.hpp"
@@ -1177,15 +1178,6 @@ void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_
     d.logical_h = d.fb.height;
 }
 
-/* How bright a display that shows HDR gets, as an EDID code. 0: it does not, or not at this pixel clock. */
-uint8_t hdr_peak(const mbox::EdidMode &mode, uint32_t pclk_hz) noexcept {
-    mbox::EdidTiming t{};
-    t.pclk_hz = pclk_hz;
-    t.hdr_peak = mode.hdr.peak ? mode.hdr.peak : hdr::usual_peak;
-    return mode.is_hdmi && mode.hdr.ready() && pclk_hz &&
-           display_guard::permits(t.link_hz(), mode.max_tmds_mhz, mode.scdc_supported) ? t.hdr_peak : 0u;
-}
-
 /* macOS sets how bright SDR content is on an HDR display, in 1 / 65536 of 100 nits. In SDR modes the
  * same parameter is a factor of at most one. */
 inline constexpr uint64_t kParameterUiScale = 6u;
@@ -1375,7 +1367,10 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
     const bool scdc_ok = sink && sink->scdc_supported;
     auto timing = requested;
     // Another display may have taken the place of the one that was shown HDR.
-    if (timing.hdr_peak) timing.hdr_peak = sink ? hdr_peak(*sink, timing.pclk_hz) : 0u;
+    if (timing.hdr_peak && !(sink && hdr::offer(*sink, timing))) {
+        timing.hdr_peak = 0u;
+        timing.ycc422 = false;
+    }
     if (timing.width < 640u || timing.width > 4096u ||
         timing.height < 480u || timing.height > 2160u || timing.pclk_hz < 25000000u ||
         !display_guard::permits(timing.link_hz(), sink ? sink->max_tmds_mhz : 0u, scdc_ok)) {
@@ -1638,11 +1633,13 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
         ? (chosen->refresh_mhz - d.active_refresh_mhz)
         : (d.active_refresh_mhz - chosen->refresh_mhz);
     if (d.on_card()) resize_card_display(d, chosen->width, chosen->height, chosen->refresh_mhz);
-    const uint8_t peak = color_id == kColorIdHdr && d.has_edid ? hdr_peak(d.edid_mode, chosen->pclk_hz) : 0u;
-    if (color_id == kColorIdHdr && !peak) return kIOReturnUnsupported;
+    const bool wants_hdr = color_id == kColorIdHdr;
+    mbox::EdidTiming probe{};
+    probe.pclk_hz = chosen->pclk_hz;
+    if (wants_hdr && !(d.has_edid && hdr::offer(d.edid_mode, probe))) return kIOReturnUnsupported;
     const bool need_kms = !d.fixed_timing && !d.on_card() && hdmi_kms::is_supported() &&
                           (chosen->width != d.fb.width || chosen->height != d.fb.height || hz_diff >= 500u ||
-                           (color_id != 0u && (d.fb.hdr_white != 0u) != (peak != 0u)));
+                           (color_id != 0u && (d.fb.hdr_white != 0u) != wants_hdr));
     if (need_kms) {
         mbox::EdidTiming t;
         mem_zero(&t, sizeof(t));
@@ -1669,7 +1666,8 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
                 chosen->width, chosen->height, (chosen->refresh_mhz + 500u) / 1000u, t);
             have_timing = (t.pclk_hz >= 25000000u && t.pclk_hz <= 600000000u);
         }
-        t.hdr_peak = peak;
+        t.hdr_peak = probe.hdr_peak;
+        t.ycc422 = probe.ycc422;
         if (have_timing && display_guard::permits(t.link_hz(), d.has_edid ? d.edid_mode.max_tmds_mhz : 0u,
                                                   d.has_edid && d.edid_mode.scdc_supported)) {
             if (!kms_apply_mode(d, t)) return kIOReturnIOError;
@@ -1827,9 +1825,10 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
         return;
     }
 
-    const auto add_colors = [](OSArray *to, uint32_t id, uint32_t depth, uint32_t eotf, uint32_t colorimetry) {
+    const auto add_colors = [](OSArray *to, uint32_t id, uint32_t depth, uint32_t eotf, uint32_t colorimetry,
+                               uint32_t encoding = 0u, uint32_t range = 0u) {
         IOAVVideoColorElement *ce = to ? kpi_IOAVVideoColorElement_withCapabilities(
-            2u, depth, 0u, 0u, eotf, colorimetry, false, nullptr, nullptr, nullptr, nullptr) : nullptr;
+            2u, depth, encoding, range, eotf, colorimetry, false, nullptr, nullptr, nullptr, nullptr) : nullptr;
         if (!ce) return;
         auto *raw = reinterpret_cast<uint8_t *>(ce);
         *reinterpret_cast<uint64_t *>(raw + 0x10u) = id;
@@ -1837,20 +1836,24 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
         kpi_OSArray_setObject(to, reinterpret_cast<const OSObject *>(ce));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(ce));
     };
-    /* IOAVVideoColorimetry (from _IOAVVideoColorimetryString): 10 = sRGB, 9 = BT.2020 RGB. EOTF 2 = PQ.
+    /* The names behind the numbers are in IOKit's _IOAVVideo...String functions. Colorimetry 10 = sRGB,
+     * 9 = BT.2020 RGB, 7 = BT.2020 YCbCr. EOTF 2 = PQ. Encoding 2 = YCbCr 4:2:2. Range 1 = limited.
      * A resolution lists the HDR colors only when they fit through the cable: macOS does not check that. */
-    bool any_hdr = false;
-    const auto shows_hdr = [&](const DisplayModeEntry &m) {
-        return d.has_edid && !d.fixed_timing && hdmi_kms::is_supported() && hdr_peak(d.edid_mode, m.pclk_hz) != 0u;
+    enum : unsigned { kSdr, kHdr422, kHdrRgb, kColorLists };
+    const auto colors_of = [&](const DisplayModeEntry &m) -> unsigned {
+        mbox::EdidTiming t{};
+        t.pclk_hz = m.pclk_hz;
+        if (!d.has_edid || d.fixed_timing || !hdmi_kms::is_supported() || !hdr::offer(d.edid_mode, t)) return kSdr;
+        return t.ycc422 ? kHdr422 : kHdrRgb;
     };
-    for (uint32_t i = 0; i < d.mode_count; ++i) any_hdr = any_hdr || shows_hdr(d.modes[i]);
-    OSArray *color_arr = kpi_OSArray_withCapacity(1u);
-    OSArray *hdr_arr = any_hdr ? kpi_OSArray_withCapacity(2u) : nullptr;
-    add_colors(color_arr, kColorIdBase, 8u, 0u, 10u);
-    add_colors(hdr_arr, kColorIdBase, 8u, 0u, 10u);
-    add_colors(hdr_arr, kColorIdHdr, 10u, 2u, 9u);
-    if (OSArray *all = hdr_arr ? hdr_arr : color_arr)
-        kpi_IORegistryEntry_setPropObj(mfb, "ColorElements", reinterpret_cast<OSObject *>(all));
+    OSArray *colors[kColorLists];
+    for (auto &list : colors) {
+        list = kpi_OSArray_withCapacity(2u);
+        add_colors(list, kColorIdBase, 8u, 0u, 10u);
+    }
+    add_colors(colors[kHdrRgb], kColorIdHdr, 10u, 2u, 9u);
+    add_colors(colors[kHdr422], kColorIdHdr, 10u, 2u, 7u, 2u, 1u);
+    unsigned best = kSdr;
 
     OSArray *timing_arr = kpi_OSArray_withCapacity(d.mode_count ? d.mode_count : 1u);
     OSArray *pref_arr = kpi_OSArray_withCapacity(1u);
@@ -1903,20 +1906,23 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
                 kpi_IOAVVideoTimingElement_setIsPreferred(te, true);
                 if (pref_arr) kpi_OSArray_setObject(pref_arr, reinterpret_cast<const OSObject *>(te));
             }
-            if (OSArray *colors = hdr_arr && shows_hdr(m) ? hdr_arr : color_arr)
-                kpi_IOAVVideoTimingElement_setColorElements(te, colors);
+            const unsigned shown = colors_of(m);
+            if (shown > best) best = shown;
+            if (OSArray *list = colors[shown]) kpi_IOAVVideoTimingElement_setColorElements(te, list);
             kpi_OSArray_setObject(timing_arr, reinterpret_cast<const OSObject *>(te));
             kpi_OSObject_release(reinterpret_cast<const OSObject *>(te));
         }
         kpi_IORegistryEntry_setPropObj(mfb, "TimingElements", reinterpret_cast<OSObject *>(timing_arr));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(timing_arr));
     }
+    if (OSArray *all = colors[best])
+        kpi_IORegistryEntry_setPropObj(mfb, "ColorElements", reinterpret_cast<OSObject *>(all));
     if (pref_arr) {
         kpi_IORegistryEntry_setPropObj(mfb, "PreferredTimingElements", reinterpret_cast<OSObject *>(pref_arr));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(pref_arr));
     }
-    if (color_arr) kpi_OSObject_release(reinterpret_cast<const OSObject *>(color_arr));
-    if (hdr_arr) kpi_OSObject_release(reinterpret_cast<const OSObject *>(hdr_arr));
+    for (OSArray *list : colors)
+        if (list) kpi_OSObject_release(reinterpret_cast<const OSObject *>(list));
     klog("[pectin:disp] Published DisplayAttributes + %u TimingElements + ColorElements (IOAVFamily OK)\n",
          d.mode_count);
 }
