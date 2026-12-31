@@ -207,10 +207,16 @@ void fill_key_value(const KeyDef &def, uint32_t key_count, const fan::Telemetry 
             break;
         }
         case KeyKind::FanNum:
-            out.bytes[0] = ft.active ? 1u : 0u;
+            out.bytes[0] = ft.measured ? 1u : 0u;
             break;
         case KeyKind::FanActualRpm:
             put_le32(out.bytes, u64_ratio_to_f32_bits(ft.tach_rpm,1));
+            break;
+        case KeyKind::FanMinRpm:
+            put_le32(out.bytes, u64_ratio_to_f32_bits(ft.min_rpm,1));
+            break;
+        case KeyKind::FanMaxRpm:
+            put_le32(out.bytes, u64_ratio_to_f32_bits(ft.max_rpm,1));
             break;
         case KeyKind::FanTargetRpm:
             put_le32(out.bytes, u64_ratio_to_f32_bits(ft.requested_rpm,1));

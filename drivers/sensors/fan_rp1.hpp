@@ -5,7 +5,9 @@ namespace pectin::fan {
 
 struct Telemetry {
     uint32_t temp_millic, duty, tach_rpm, requested_rpm;
-    bool active, automatic, measured, controllable, manual;
+    uint32_t min_rpm, max_rpm; // measured at startup, zero until then
+    bool active, automatic, controllable, manual;
+    bool measured; // the fan has reported its speed
 };
 
 enum class Result { Success, Busy, Invalid, Unavailable, Denied };

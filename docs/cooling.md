@@ -19,7 +19,7 @@ The shared boot configuration leaves the firmware curve unchanged. For custom cu
 
 Apps can tell from `ProcessInfo.thermalState`, as on a Mac, when heat slows the board: it is fair from about 80 °C and serious from 85 °C.
 
-## Monitoring and manual boosts
+## Monitoring and manual control
 
 Run this on the Pi to check fan and chip temperature readings.
 
@@ -34,22 +34,33 @@ ioreg -r -k Pi5FanRoute -l -w0 -d 1 | grep -E 'Pi5Fan|Pi5SoCTemperature'
 | `Pi5FanDutyPercent` | Commanded PWM duty. Actual RPM takes time to settle. |
 | `Pi5FanTach` | Measured RPM when `Pi5FanTachValid` is true |
 | `Pi5FanControlAvailable` | Whether the controller can accept a manual request |
-| `Pi5FanObservedLowRPM` and `Pi5FanObservedHighRPM` | Range learned during this boot |
+| `Pi5FanLowestRPM` and `Pi5FanHighestRPM` | Range measured at startup |
 
-**Manual control can only increase cooling.** The controller first needs stable measurements at two different automatic speeds. On a cool board it may never observe both. Each restart clears the learned range.
+Mac apps such as Stats show and set the fan speed. They offer control only between a lowest and a highest speed. Neither the connector nor the device tree names them, and fans differ. So pectin **measures both at every start**: a few seconds at full speed, then a few at the slowest step of the curve.
 
-One privileged application at a time can request an RPM within that range. The automatic curve sets the minimum, following the [iStat Menus convention](https://bjango.com/help/istatmenus7/fans/). The fan may run faster than requested. Returning to automatic mode or closing the connection ends the boost.
+One privileged application at a time can set a speed in that range. Lower and higher requests get the nearest speed in it. The automatic curve sets the minimum, so the fan may run faster than requested. Automatic mode in the app means the curve from `config.txt`. The fan also returns to it when the app quits or crashes.
+
+### Which fans apps can see
+
+| Cooling | Speed | In Mac apps |
+| --- | --- | --- |
+| Fan with a speed signal on the fan connector | Follows the curve | Speed and control |
+| Fan without a speed signal on the fan connector | Follows the curve once [`dtparam=cooling_fan`](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README) turns the connector on | No fan |
+| Fan on 5 V, USB or its own power | Not controlled by the Pi | No fan |
+| Fan on a GPIO pin with `dtoverlay=gpio-fan` | Not supported | No fan |
+| No fan | | No fan, as on a MacBook Air |
 
 ### Monitoring apps
 
-The [SMC interface](../drivers/sensors/smc_keys.hpp) exposes fan keys as readings and controls become available. The connector supplies no rated RPM limits. Apps that require a fixed minimum or maximum may omit the fan slider.
+The [SMC interface](../drivers/sensors/smc_keys.hpp) provides the fan keys of a Mac.
 
 | Key | Format | Meaning |
 | --- | --- | --- |
-| `FNum` | `ui8` | Number of managed fans, zero or one |
-| `F0Ac` | `flt` | Measured RPM. Present only with a valid tachometer reading. |
+| `FNum` | `ui8` | Number of managed fans with a speed signal, zero or one. The other keys are present only with such a fan. |
+| `F0Ac` | `flt` | Measured RPM |
+| `F0Mn` and `F0Mx` | `flt` | Lowest and highest RPM. Present once measured. |
 | `F0md` | `ui8` | 0 for automatic, 1 for manual. Read-only until manual control is available. |
-| `F0Tg` | `flt` | Requested RPM, or zero when idle. Present when manual control is available or active. |
+| `F0Tg` | `flt` | Requested RPM, or zero without a request. Present once the range is measured. |
 
 Key names are case-sensitive. RPM values use four-byte little-endian floats. A client must select manual mode and request its target on the same connection.
 

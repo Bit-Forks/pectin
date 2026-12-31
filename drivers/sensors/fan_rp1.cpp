@@ -152,9 +152,9 @@ void publish(const Controller &c) noexcept {
     if (s.measured) kpi_IORegistryEntry_setPropU64(pe,"Pi5FanTach",s.tach_rpm,32);
     kpi_IORegistryEntry_setPropBool(pe,"Pi5FanControlAvailable",s.controllable);
     kpi_IORegistryEntry_setPropU64(pe,"Pi5FanRequestedRPM",s.requested_rpm,32);
-    if (c.range.ready()) {
-        kpi_IORegistryEntry_setPropU64(pe,"Pi5FanObservedLowRPM",c.range.low.rpm,32);
-        kpi_IORegistryEntry_setPropU64(pe,"Pi5FanObservedHighRPM",c.range.high.rpm,32);
+    if (s.max_rpm) {
+        kpi_IORegistryEntry_setPropU64(pe,"Pi5FanLowestRPM",s.min_rpm,32);
+        kpi_IORegistryEntry_setPropU64(pe,"Pi5FanHighestRPM",s.max_rpm,32);
     }
 }
 
@@ -171,7 +171,7 @@ void poll(bool initial = false) noexcept {
             const auto crit = cfg.valid ? cfg.critical : 85000u;
             const auto filtered = g_fan.temp_filter.update(temp, crit);
             c.sample(cfg, filtered, rpm);
-            const bool snap = initial || c.state.manual ||
+            const bool snap = initial || c.state.manual || c.measuring() ||
                               c.condition == Condition::Emergency ||
                               c.condition == Condition::MissingFeedback;
             const auto next_pwm = g_fan.slew.step(c.state.duty, snap);
