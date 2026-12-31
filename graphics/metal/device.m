@@ -12209,11 +12209,12 @@ static void rv_scale_signal(const PectinScalerEvent *e) {
     if (event && [event signaledValue] < e->signal) [event setSignaledValue:e->signal];
     [event release];
 }
+/* No device: an add-on's card draws the desktop, and the pictures may be in its memory only. Nothing is copied then. */
 static kern_return_t rv_scale_request(void *device, const PectinScalerRequest *r) {
     kern_return_t kr = (kern_return_t)0xe00002c7;   /* kIOReturnUnsupported */
     const uint64_t start = rv_uptime_ns();
     void *from = IOSurfaceLookup(r->source), *to = IOSurfaceLookup(r->destination);
-    if (from && to && !(r->options & PECTIN_SCALER_ROTATE)) {
+    if (device && from && to && !(r->options & PECTIN_SCALER_ROTATE)) {
         @autoreleasepool {
             if (IOSurfaceLock(from, 1u, NULL) == KERN_SUCCESS) {
                 if (IOSurfaceLock(to, 0u, NULL) == KERN_SUCCESS) {
@@ -12243,6 +12244,11 @@ static void *rv_scale_main(void *device) {
     PECTIN_PRESENT_LOG("no scaler for mirrored displays: 0x%x", (unsigned)kr);
     (void)kr;
     return NULL;
+}
+static void rv_scale_start(PectinV3DDevice *device) {
+    static int started;
+    if (!__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL) &&
+        !mf_thread_start("pectin.graphics.scaler", rv_scale_main, [device retain])) [device release];
 }
 
 /* Persistent non-owning texture wrappers around the two kernel HVS scanout buffers
@@ -13117,6 +13123,22 @@ static void rv_scale_on_gpu(void) {
     setOption(forced, 1);
 }
 
+/* Mirrored displays while an add-on's card draws the desktop: the Pi's GPU cannot see the pictures in the card's memory,
+ * so QuartzCore has the card copy them. It does so only if it also scales the picture itself. A virtual display that
+ * mirrors another one copies with the scaler alone. It stays empty, but without a scaler it would stop WindowServer. */
+static void rv_mirror_on_card(void) {
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    const unsigned copies = 183, scales = 195;
+    const char *a = option ? option(copies) : NULL, *b = option ? option(scales) : NULL;
+    if (!setOption || !a || strcmp(a, "CA_FORCE_COPY_SURFACE_GPU") || !b || strcmp(b, "CA_DISABLE_DISPLAY_SCALING")) {
+        pectin_public_log("QuartzCore has no setting for mirroring on the card");
+        return;
+    }
+    setOption(copies, 1);
+    setOption(scales, 1);
+}
+
 #include "window_surface.h"
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
@@ -13128,7 +13150,11 @@ PECTIN_RESOLVE_FALLBACK
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
         id addon = rv_addon_device(ADDON_DESKTOP_SYMBOL, port);
-        if (addon) return addon;
+        if (addon) {
+            rv_mirror_on_card();
+            rv_scale_start(nil);
+            return addon;
+        }
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */
@@ -13182,11 +13208,7 @@ PECTIN_RESOLVE_FALLBACK
             if (IOServiceOpen(port, mach_task_self(), 0, &gDev.waitConn) != KERN_SUCCESS) gDev.waitConn = 0;   /* tint.h */
         }
     }
-    if (gDev.isWindowServer && gDev.hwCtx.initialized) {
-        static int scaling;
-        if (!__atomic_exchange_n(&scaling, 1, __ATOMIC_ACQ_REL) &&
-            !mf_thread_start("pectin.graphics.scaler", rv_scale_main, [self retain])) [self release];
-    }
+    if (gDev.isWindowServer && gDev.hwCtx.initialized) rv_scale_start(self);
     if (gDev.isWindowServer && gDev.conn && !gDisplay.cpu[0] &&
         pectin_refresh_display(&gDisplay, gDev.conn) == PectinDisplayReplaced) {
         PECTIN_TRACE("Mapped display %ux%u pitch=%u size=%u gpuVa=0x%x", gDisplay.mode.width,
