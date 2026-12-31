@@ -87,6 +87,6 @@ ioreg -lw0 | grep '"Pi5PowerRails"'
 
 By default, the Pi samples [firmware power rails](https://www.raspberrypi.com/documentation/computers/os.html#pmic_read_adc) every 30 seconds. Each rail can report `Microvolts` and `Microamps`. `Microwatts` appears when both are available from the same sample. Missing readings are omitted.
 
-`EXT5V` reports input voltage and `BATT` reports the RTC battery voltage. Some 5 V loads bypass the monitored rails. Summing the readings cannot give total board power or isolate CPU consumption.
+`EXT5V` reports input voltage, which apps show as "DC In", and `BATT` reports the RTC battery voltage. Some 5 V loads bypass the monitored rails. Summing the readings cannot give total board power or isolate CPU consumption.
 
 When reading CPU frequency data from `voltage-states5-sram`, the first four bytes of each entry give frequency in Hz. The remaining four bytes are zero because firmware supplies no per-frequency SRAM voltage. Treat this as unavailable data.

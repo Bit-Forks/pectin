@@ -4,7 +4,7 @@
  * Several compatibility keys share one source:
  *   - Tp01, Tp05, TC0P, TC0D and Tg0f share the SoC temperature (mailbox / fan poll cache).
  *   - NVMe SSD temperature: NVMe Admin Get Log Page SMART/Health (when PCIe1 NVMe is online)
- *   - VDD_CORE supplies voltage and current. Rail power is exposed by name in Pi5PowerRails.
+ *   - VD0R is the input voltage (EXT5V). Every rail is exposed by name in Pi5PowerRails.
  *   - F0Ac reports measured RPM. F0Tg represents an explicit client request.
  *
  * Compiled with `-mgeneral-regs-only`: IEEE-754 binary32 (`'flt '`) conversion uses pure 64-bit
@@ -195,15 +195,13 @@ void fill_key_value(const KeyDef &def, uint32_t key_count, const fan::Telemetry 
             put_le32(out.bytes, u64_ratio_to_f32_bits(mc, 1000ULL));
             break;
         }
-        case KeyKind::VddCoreVolt:
-        case KeyKind::VddCoreCurr: {
-            uint64_t uv, ua;
-            if (!mbox::latest_pmic(&uv, &ua)) {
+        case KeyKind::InputVolt: {
+            uint32_t uv;
+            if (!mbox::input_voltage(uv)) {
                 out.result = kSmcResultKeyNotFound;
                 break;
             }
-            const auto reading = def.kind == KeyKind::VddCoreVolt ? uv : ua;
-            put_le32(out.bytes, u64_ratio_to_f32_bits(reading, 1000000ULL));
+            put_le32(out.bytes, u64_ratio_to_f32_bits(uv, 1000000ULL));
             break;
         }
         case KeyKind::FanNum:
