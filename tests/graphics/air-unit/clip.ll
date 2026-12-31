@@ -94,6 +94,34 @@ define <4 x float> @cube_fragment(ptr addrspace(1) %t, ptr addrspace(2) %s) {
   ret <4 x float> %c
 }
 
+; Comparisons of one value in a row, which LLVM turns into a switch.
+define <4 x float> @choice_fragment(ptr addrspace(2) %u) {
+  %x = load i32, ptr addrspace(2) %u, align 4
+  %a = getelementptr inbounds i8, ptr addrspace(2) %u, i64 16
+  %is0 = icmp eq i32 %x, 0
+  br i1 %is0, label %zero, label %not0
+zero:
+  %v0 = load <4 x float>, ptr addrspace(2) %a, align 16
+  br label %end
+not0:
+  %is1 = icmp eq i32 %x, 1
+  br i1 %is1, label %one, label %not1
+one:
+  %b = getelementptr inbounds i8, ptr addrspace(2) %u, i64 32
+  %v1 = load <4 x float>, ptr addrspace(2) %b, align 16
+  br label %end
+not1:
+  %is2 = icmp eq i32 %x, 2
+  br i1 %is2, label %two, label %end
+two:
+  %c = getelementptr inbounds i8, ptr addrspace(2) %u, i64 48
+  %v2 = load <4 x float>, ptr addrspace(2) %c, align 16
+  br label %end
+end:
+  %r = phi <4 x float> [ %v0, %zero ], [ %v1, %one ], [ %v2, %two ], [ zeroinitializer, %not1 ]
+  ret <4 x float> %r
+}
+
 !air.vertex = !{!0, !11, !23}
 !0 = !{ptr @clip_vertex, !1, !4}
 !1 = !{!2, !3}
@@ -103,7 +131,7 @@ define <4 x float> @cube_fragment(ptr addrspace(1) %t, ptr addrspace(2) %s) {
 !5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4"}
 !6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"ushort2"}
 ; Libraries can list hundreds of functions of one stage. Look past the 64th.
-!air.fragment = !{!7, !15, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !19, !22, !42}
+!air.fragment = !{!7, !15, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !19, !22, !42, !46}
 !7 = !{ptr @clip_fragment, !8, !10}
 !8 = !{!9}
 !9 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
@@ -143,3 +171,6 @@ define <4 x float> @cube_fragment(ptr addrspace(1) %t, ptr addrspace(2) %s) {
 !43 = !{!44, !45}
 !44 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube<float, sample>"}
 !45 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}
+!46 = !{ptr @choice_fragment, !8, !47}
+!47 = !{!48}
+!48 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 64, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 64, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Values"}

@@ -205,6 +205,13 @@ int main(void)
    rp_pass_free_locked(ps);
    mfrp_pipeline_destroy(p);
    puts("PASS a cube map is sampled by the texture unit, from six tiled faces with their levels");
+   d.fs_name = "choice_fragment";
+   if (!(p = mfrp_pipeline_create(&d, err, sizeof(err)))) {
+      fprintf(stderr, "a chain of comparisons failed: %s\n", err);
+      return 1;
+   }
+   mfrp_pipeline_destroy(p);
+   puts("PASS a chain of comparisons that LLVM turns into a switch");
    d.vs_name = "packed_vertex";
    d.fs_name = "depth_fragment";
    d.depth_format = 252;
