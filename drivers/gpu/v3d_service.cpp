@@ -23,6 +23,7 @@
 #include "submission.hpp"
 #include "service_class.hpp"
 #include "vc_mailbox.hpp"
+#include "window_surface.hpp"
 #include "hevc_service.hpp"
 #include "vma2_kpi.hpp"
 #include "uart_log.hpp"
@@ -37,6 +38,7 @@ inline constexpr uint32_t kSgxInstanceSize = 0x180u;
 inline constexpr uint32_t kSvcInstanceSize = 0x400u;
 inline constexpr uint32_t kUcInstanceSize  = 0x200u;
 inline constexpr uint32_t kUcTaskOffset    = 0x180u;
+inline constexpr uint32_t kUcSurfaceOffset = 0x188u;
 
 ServiceClass<kSgxInstanceSize> profilerNode{};
 ServiceClass<kSgxInstanceSize> scaler{};
@@ -48,6 +50,12 @@ static_assert(kUcTaskOffset + sizeof(task_t) <= kUcInstanceSize);
 inline task_t &client_task(void *self) noexcept {
     auto *storage = static_cast<uint8_t *>(self);
     return *reinterpret_cast<task_t *>(storage + kUcTaskOffset);
+}
+
+/* open only for a client of type window_surface::kClientType */
+static_assert(kUcSurfaceOffset + sizeof(window_surface::Surface) <= kUcInstanceSize);
+inline window_surface::Surface &client_surface(void *self) noexcept {
+    return *reinterpret_cast<window_surface::Surface *>(static_cast<uint8_t *>(self) + kUcSurfaceOffset);
 }
 
 using DtorFn = void (*)(void *);
@@ -186,6 +194,7 @@ void uc_release_bos(void *self, const char *why) noexcept {
     pectin::hevc::service::close_owner(uc_owner(self));
     display::release_dual_presentation(uc_owner(self));
     display::scanout_release(uc_owner(self));
+    if (client_surface(self).task) window_surface::close(client_surface(self));
     const uint32_t n = v3d::release_owner(uc_owner(self));
     if (n) vlog("[pectin:gpu] %s: freed %u BO(s) left by client %p\n", why, n, self);
 }
@@ -205,7 +214,8 @@ bool uc_initWithTask4(void *self, task_t task, void *security, uint32_t type,
                       OSDictionary *props) noexcept {
     if (!kpi_IOUserClient_initWithTask4(self, task, security, type, props)) return false;
     client_task(self) = task;
-    track_client_add(self);
+    if (type == window_surface::kClientType) window_surface::open(client_surface(self), task);
+    else track_client_add(self);
     return true;
 }
 
@@ -243,8 +253,7 @@ uint32_t requested_display(const IOExternalMethodArguments &args) noexcept {
     return args.scalarInput && args.scalarInputCount && args.scalarInput[0] == 1u ? 1u : 0u;
 }
 
-IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
-                           IOExternalMethodDispatch *, OSObject *, void *) noexcept {
+[[gnu::noinline]] IOReturn gpu_request(void *self, uint32_t selector, IOExternalMethodArguments *args) noexcept {
     if (!args) return kIOReturnBadArgument;
     switch (selector) {
         case 32u: case 33u: case 34u: case 35u: case 36u: case 38u:
@@ -577,6 +586,14 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     }
 }
 
+IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
+                           IOExternalMethodDispatch *, OSObject *, void *) noexcept {
+    if (!args) return kIOReturnBadArgument;
+    if (client_surface(self).task) return window_surface::call(client_surface(self), selector, *args);
+    if (selector == PECTIN_WINDOW_SURFACE) return window_surface::share(client_task(self), *args);
+    return gpu_request(self, selector, args);
+}
+
 /* =========================================================================
  * PectinV3DAccelerator IOService virtual methods
  * ========================================================================= */
@@ -714,6 +731,7 @@ void publish_scaler(IOService *resources) noexcept {
 
 IOService *publish_accelerator() noexcept {
     (void)hevc::service::init();
+    if (!window_surface::init()) return nullptr;
     if (!g_client_lock) g_client_lock = kpi_IOLockAlloc();
     if (!g_client_usage) {
         constexpr size_t bytes = sizeof(ClientUsage) * kMaxTrackedClients;

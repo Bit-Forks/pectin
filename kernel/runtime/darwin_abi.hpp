@@ -494,6 +494,8 @@ void kpi_IOEthernetInterface_ctor(void *self, const pectin::OSMetaClass *mc);
 
 /* IOSurface */
 pectin::IOSurface *kpi_IOSurfaceRoot_lookupSurface(pectin::IOSurfaceRoot *root, uint32_t surfaceID, pectin::task_t task);
+pectin::IOReturn kpi_IOSurfaceRoot_copyPortNameForSurfaceInTask(pectin::IOSurfaceRoot *root, pectin::task_t task,
+                                                                pectin::IOSurface *surf, uint32_t *name);
 pectin::IOMemoryDescriptor *kpi_IOSurface_getMemoryDescriptor(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getWidth(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getHeight(const pectin::IOSurface *surf);

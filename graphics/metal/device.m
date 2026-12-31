@@ -12957,6 +12957,7 @@ static void rv_scale_on_gpu(void) {
     rv_set_option(forced, 1);
 }
 
+#include "window_surface.h"
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
@@ -14941,6 +14942,13 @@ static void pectin_warn_stub_library(void) {
     PectinV3DFence *f = [[PectinV3DFence alloc] init];
     f->_device = self;
     return f;
+}
+- (id)newGLDrawable { return [[PectinGLDrawable alloc] init]; }
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)number {
+    RvWindowSurface surface;
+    if (!rv_window_surface(number, PECTIN_WINDOW_SURFACE_BUFFERS, 0, 0, &surface)) return RV_NO_SURFACE;
+    *mode = surface.mode; *width = surface.width; *height = surface.height;
+    return KERN_SUCCESS;
 }
 - (id)newEvent {
     PectinV3DEvent *e = [[PectinV3DEvent alloc] init];
