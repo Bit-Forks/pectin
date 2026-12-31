@@ -372,6 +372,9 @@ extern const int kpi_hz;
 /* What XNU calls to turn the machine off (0) or to restart it (1, after a panic 4). */
 using PlatformHaltFn = int (*)(unsigned int type);
 extern PlatformHaltFn kpi_PE_halt_restart;
+/* Where check_for_panic_log() mapped /pram, uncached, and its size. */
+extern uint64_t kpi_gPanicBase;
+extern uint32_t kpi_gPanicSize;
 bool kpi_IOPMRootDomainGetWillShutdown(void);
 bool kpi_vfs_shutdown_in_progress(void);
 bool kpi_vfs_shutdown_finished(void);
