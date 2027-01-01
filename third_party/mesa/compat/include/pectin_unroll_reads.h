@@ -24,7 +24,45 @@ struct unroll {
         nir_def *next[UNROLL_MOST_VALUES];      /* phi[i] in the next turn */
         nir_phi_instr *exit[UNROLL_MOST_VALUES];
         nir_def *last[UNROLL_MOST_VALUES];      /* exit[i]: this value of the last turn */
+        bool inside;                    /* take clamps as if their value was always in the range */
 };
+
+/* min(max(phi, low), high), in either order */
+struct unroll_clamp {
+        nir_alu_instr *alu;
+        unsigned phi;
+        nir_scalar low, high;
+};
+
+static bool
+unroll_is_clamp(const struct unroll *u, nir_scalar s, struct unroll_clamp *clamp)
+{
+        if (!nir_scalar_is_alu(s) || s.def->num_components != 1 || s.def->bit_size != 32)
+                return false;
+        const nir_op outer = nir_scalar_alu_op(s);
+        if (outer != nir_op_imin && outer != nir_op_imax)
+                return false;
+        for (unsigned i = 0; i < 2; i++) {
+                const nir_scalar inner = nir_scalar_chase_alu_src(s, i);
+                if (!nir_scalar_is_alu(inner) ||
+                    nir_scalar_alu_op(inner) != (outer == nir_op_imin ? nir_op_imax : nir_op_imin))
+                        continue;
+                for (unsigned k = 0; k < 2; k++) {
+                        const nir_scalar x = nir_scalar_chase_alu_src(inner, k);
+                        const nir_scalar a = nir_scalar_chase_alu_src(s, 1 - i), b = nir_scalar_chase_alu_src(inner, 1 - k);
+                        if (nir_def_block(a.def) == u->body || nir_def_block(b.def) == u->body)
+                                continue;
+                        for (unsigned p = 0; p < u->phis; p++) {
+                                if (x.def != &u->phi[p]->def || x.def->num_components != 1)
+                                        continue;
+                                *clamp = (struct unroll_clamp){ nir_def_as_alu(s.def), p, outer == nir_op_imin ? b : a,
+                                                                outer == nir_op_imin ? a : b };
+                                return true;
+                        }
+                }
+        }
+        return false;
+}
 
 /* How much def grows per turn of the loop, -1: not known */
 static int64_t
@@ -48,6 +86,9 @@ unroll_stride(const struct unroll *u, nir_scalar s, unsigned depth)
                 return 0;
         if (!nir_scalar_is_alu(s) || depth > 8)
                 return -1;
+        struct unroll_clamp clamp;
+        if (u->inside && unroll_is_clamp(u, s, &clamp))
+                return unroll_stride(u, nir_get_scalar(&u->phi[clamp.phi]->def, 0), depth + 1);
         const nir_op op = nir_scalar_alu_op(s);
         if (op != nir_op_iadd && op != nir_op_ishl && op != nir_op_imul && op != nir_op_ior)
                 return -1;
@@ -299,6 +340,86 @@ unrolled_loop(const struct unroll *u, unsigned turns, nir_def *limit, nir_def **
         _mesa_hash_table_destroy(map, NULL);
 }
 
+/* "a[clamp(x + k, 0, width - 1)]": filters do this for the pixels at the edges, and everywhere else the clamp only
+ * hides that the reads are neighbours. So the loop gets a copy without clamps, for when no lane needs them.
+ */
+static bool
+unroll_without_clamps(struct unroll *u, nir_loop *loop, nir_def **value)
+{
+        struct unroll_clamp clamp[4];
+        unsigned clamps = 0;
+        if (u->below || loop->partially_unrolled)
+                return false;
+        nir_foreach_instr(instr, u->body) {
+                if (instr->type != nir_instr_type_alu || clamps == ARRAY_SIZE(clamp))
+                        continue;
+                clamps += unroll_is_clamp(u, nir_get_scalar(nir_instr_def(instr), 0), &clamp[clamps]) &&
+                          unroll_stride(u, nir_get_scalar(&u->phi[clamp[clamps].phi]->def, 0), 0) == 1;
+        }
+        /* only when that makes neighbours of reads that aren't any now */
+        bool gains = false;
+        nir_foreach_instr(instr, u->body) {
+                if (!clamps || instr->type != nir_instr_type_intrinsic)
+                        continue;
+                nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic != nir_intrinsic_load_ssbo || in->def.bit_size != 32 || in->def.num_components > 2)
+                        continue;
+                const nir_scalar offset = nir_get_scalar(in->src[1].ssa, 0);
+                u->inside = false;
+                const bool now = unroll_stride(u, offset, 0) == in->def.num_components * 4;
+                u->inside = true;
+                gains |= !now && unroll_stride(u, offset, 0) == in->def.num_components * 4;
+                u->inside = false;
+        }
+        if (!gains)
+                return false;
+
+        nir_builder *b = u->b;
+        b->cursor = nir_before_cf_node(&loop->cf_node);
+        nir_def *more = nir_isub(b, nir_mov_scalar(b, u->end), value[u->counter]);
+        if (!u->end_is_last)
+                more = nir_iadd_imm(b, more, -1);
+        nir_def *free = nir_imm_true(b);
+        for (unsigned i = 0; i < clamps; i++) {
+                nir_def *first = value[clamp[i].phi], *last = nir_iadd(b, first, more);
+                free = nir_iand(b, free, nir_ige(b, first, nir_mov_scalar(b, clamp[i].low)));
+                free = nir_iand(b, free, nir_ige(b, nir_mov_scalar(b, clamp[i].high), last));
+                free = nir_iand(b, free, nir_ige(b, last, first));
+        }
+        /* What the code after the loop uses, until both loops are in place */
+        nir_def *after[UNROLL_MOST_VALUES];
+        for (unsigned i = 0; i < u->exits; i++) {
+                after[i] = nir_undef(b, u->last[i]->num_components, u->last[i]->bit_size);
+                nir_def_rewrite_uses(&u->exit[i]->def, after[i]);
+                nir_instr_remove(&u->exit[i]->instr);
+        }
+        nir_if *inside = nir_push_if(b, nir_vote_all(b, 1, free));
+        nir_push_else(b, inside);
+        nir_pop_if(b, inside);
+
+        nir_cf_list list;
+        nir_cf_extract(&list, nir_before_cf_node(&loop->cf_node), nir_after_cf_node(&loop->cf_node));
+        struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+        nir_cf_list_clone_and_reinsert(&list, &inside->cf_node, nir_before_cf_list(&inside->then_list), map);
+        nir_cf_reinsert(&list, nir_before_cf_list(&inside->else_list));
+        loop->partially_unrolled = true;        /* not again */
+
+        for (unsigned i = 0; i < u->exits; i++) {
+                nir_phi_instr *phi = nir_phi_instr_create(b->shader);
+                nir_def_init(&phi->instr, &phi->def, u->last[i]->num_components, u->last[i]->bit_size);
+                nir_phi_instr_add_src(phi, nir_if_last_then_block(inside), unrolled_value(map, u->last[i]));
+                nir_phi_instr_add_src(phi, nir_if_last_else_block(inside), u->last[i]);
+                nir_instr_insert(nir_after_phis(nir_cf_node_as_block(nir_cf_node_next(&inside->cf_node))), &phi->instr);
+                nir_def_replace(after[i], &phi->def);
+        }
+        for (unsigned i = 0; i < clamps; i++) {
+                nir_def *copy = unrolled_value(map, &clamp[i].alu->def);
+                nir_def_rewrite_uses(copy, unrolled_value(map, &u->phi[clamp[i].phi]->def));
+        }
+        _mesa_hash_table_destroy(map, NULL);
+        return true;
+}
+
 static bool
 unroll_loop(nir_loop *loop)
 {
@@ -312,6 +433,8 @@ unroll_loop(nir_loop *loop)
         nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
         for (unsigned i = 0; i < u.phis; i++)
                 value[i] = nir_phi_get_src_from_block(u.phi[i], before)->src.ssa;
+        if (unroll_without_clamps(&u, loop, value))
+                return true;
         nir_scalar first = nir_get_scalar(value[u.counter], 0);
         first = nir_scalar_chase_movs(first);
         const bool known = !u.below && nir_scalar_is_const(first) && nir_scalar_is_const(u.end);

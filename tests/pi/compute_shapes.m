@@ -201,6 +201,19 @@ enum { THREADS = 65536, GUARD = 4096 };                   // GUARD: words behind
         } \
     s = p / c + (q / c << 8); t = a / c + (b / c << 8);
 
+// Loops that read at a clamped position, most threads without need: some take no turn, some start next to INT_MAX or
+// anywhere. The position and the values of the last turn are used after the loop.
+#define WALK_CLAMPED \
+    const int gx = g % 40, low = from * 3, high = 39 - low; int last = -1; uint c = 0; \
+    if (g % 3 != 1 || g > 600) \
+        for (int y = gx - (int)n; y < gx + (int)(g >> 3 & 7) - 2; y++) { \
+            last = clamp(y, low, high); s = s * 3 + x[g / 40 * 40 + last] * w[c]; c += 1; \
+        } \
+    t = last * 5 + c; \
+    int y = g % 5 != 0 ? (int)(g * 2654435769u) : g % 2 != 0 ? 0x7ffffffc : 3; uint v = 0; \
+    for (uint k = 0; k < n; k++) { v = x[clamp(y, 3, 30)]; t = t * 3 + v; y = (int)((uint)y + 1u); } \
+    s ^= v + (uint)y;
+
 #define TEXT2(...) #__VA_ARGS__
 #define TEXT(...) TEXT2(__VA_ARGS__)
 static NSString *const kSource =
@@ -225,6 +238,7 @@ static NSString *const kSource =
      "WALKS(walk_bytes, device const, " TEXT(WALK_BYTES) ")\nWALKS(walk_wrap, device const, " TEXT(WALK_WRAP) ")\n"
      "WALKS(walk_strided, device const, " TEXT(WALK_STRIDED) ")\nWALKS(walk_others, device const, " TEXT(WALK_OTHERS) ")\n"
      "WALKS(walk_breaks, device const, " TEXT(WALK_BREAKS) ")\nWALKS(walk_box, device const, " TEXT(WALK_BOX) ")\n"
+     "WALKS(walk_clamped, device const, " TEXT(WALK_CLAMPED) ")\n"
      "kernel void swap_pairs(device uint *out [[buffer(0)]], device const uint *in [[buffer(2)]],"
      " uint g [[thread_position_in_grid]]) {"
      " const uint a = in[g * 2], b = in[g * 2 + 1]; out[g * 2] = b; out[g * 2 + 1] = a; }\n"
@@ -380,7 +394,8 @@ static void walk_on_cpu(int body, uint *x, const uint *w, const int *limit, uint
     case 10: { WALK_STRIDED break; }
     case 11: { WALK_OTHERS break; }
     case 12: { WALK_BREAKS break; }
-    default: { WALK_BOX break; }
+    case 13: { WALK_BOX break; }
+    default: { WALK_CLAMPED break; }
     }
     out[0] = s, out[1] = t;
 }
@@ -389,14 +404,14 @@ static int walks(void) {
     static NSString *const kNames[] = {@"walk", @"walk_uneven", @"walk_nested", @"walk_stores", @"walk_window", @"walk_fixed",
                                       @"walk_column", @"walk_row", @"walk_bytes", @"walk_wrap",
                                       @"walk_strided", @"walk_others", @"walk_breaks",
-                                      @"walk_box"};
+                                      @"walk_box", @"walk_clamped"};
     enum { COUNT = 1000, VALUES = 40000 };
     id<MTLBuffer> w = [gQueue.device newBufferWithLength:4096 options:0];
     uint *weights = w.contents, *copy = malloc(VALUES * 4);
     for (uint i = 0; i < 1024; i++)
         weights[i] = (i * 40503u) ^ 5;
     int failed = 0;
-    for (int body = 0; body < 14; body++)
+    for (int body = 0; body < 15; body++)
         for (int n = 1; n <= (body == 5 ? 2 : 17); n++)
             for (int v = 0; v < 4; v++)
                 @autoreleasepool {
