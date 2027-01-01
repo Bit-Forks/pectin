@@ -48,6 +48,24 @@ mf_nir_options(struct mf_device *dev)
    return &pectin_v3d71_options;
 }
 
+static nir_shader_compiler_options whole_batch;
+
+static void
+init_whole_batch(void)
+{
+   whole_batch = pectin_v3d71_options;
+   whole_batch.divergence_analysis_options &= ~nir_divergence_multiple_workgroup_per_compute_subgroup;
+}
+
+/* for kernels whose threadgroups fill their batches of 16 threads */
+static const nir_shader_compiler_options *
+whole_batch_options(void)
+{
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+   pthread_once(&once, init_whole_batch);
+   return &whole_batch;
+}
+
 static unsigned
 type_size_vec4(const struct glsl_type *type, bool bindless)
 {
@@ -2105,6 +2123,12 @@ mf_compute_compile(struct mf_device *dev, struct nir_shader *cs, uint32_t tex_32
    NIR_PASS(_, cs, nir_shader_intrinsics_pass, add_group_base, nir_metadata_control_flow, NULL);
    NIR_PASS(_, cs, nir_lower_vars_to_ssa);
    NIR_PASS(_, cs, nir_lower_system_values);
+   /* V3D packs several workgroups into one batch of 16 threads only when a group does not fill its batches
+    * (v3d_csd_choose_workgroups_per_supergroup). Otherwise all threads of a batch have the same group: what
+    * depends on its position alone is uniform, and its constants need no lookup per thread. */
+   if (!cs->info.workgroup_size_variable &&
+       cs->info.workgroup_size[0] * cs->info.workgroup_size[1] * cs->info.workgroup_size[2] % 16 == 0)
+      cs->options = whole_batch_options();
    prepare_stored(dev, cs, prepare_kernel);
 
    struct v3d_key key;
