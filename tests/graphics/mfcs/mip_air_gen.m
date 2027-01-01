@@ -13,6 +13,7 @@
 //   graphics/compiler/mfcs_conv2d.metal -> graphics/compiler/mfcs_conv2d_weights_air.h pectin_conv2d_weights MFCS_CONV2D_WEIGHTS (kMfcsConv2DWeightsAir)
 //   graphics/compiler/mfcs_conv2d.metal -> graphics/compiler/mfcs_conv2d_source_air.h pectin_conv2d_source MFCS_CONV2D_SOURCE (kMfcsConv2DSourceAir)
 //   graphics/compiler/mfcs_depthwise.metal -> graphics/compiler/mfcs_depthwise_air.h pectin_depthwise MFCS_DEPTHWISE (kMfcsDepthwiseAir)
+//   graphics/compiler/mfcs_depthwise.metal -> graphics/compiler/mfcs_depthwise_fours_air.h pectin_depthwise_fours MFCS_DEPTHWISE_FOURS (kMfcsDepthwiseFoursAir)
 //   graphics/compiler/mfcs_matmul.metal -> graphics/compiler/mfcs_matmul_air.h pectin_matmul MFCS_MATMUL (kMfcsMatmulAir)
 //   graphics/compiler/mfcs_matmul.metal -> graphics/compiler/mfcs_matmul_pack_air.h pectin_matmul_pack MFCS_MATMUL_PACK (kMfcsMatmulPackAir)
 //   graphics/compiler/mfcs_matmul.metal -> graphics/compiler/mfcs_matmul_half_air.h pectin_matmul_half MFCS_MATMUL_HALF (kMfcsMatmulHalfAir)
@@ -60,6 +61,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                   : [kernel isEqual:@"pectin_conv2d_weights"] ? @"the weights of pectin_conv2d in the order it reads them"
                   : [kernel isEqual:@"pectin_conv2d_source"] ? @"the source of pectin_conv2d in the order it reads it"
                   : [kernel isEqual:@"pectin_depthwise"] ? @"MetalPerformanceShaders' depthwise convolution"
+                  : [kernel isEqual:@"pectin_depthwise_fours"] ? @"MetalPerformanceShaders' depthwise convolution, four channels at once"
                   : [kernel isEqual:@"pectin_matmul"] ? @"MetalPerformanceShaders' matrix product"
                   : [kernel isEqual:@"pectin_matmul_pack"] ? @"a factor of pectin_matmul in the order it reads it"
                   : [kernel isEqual:@"pectin_matmul_half"] ? @"MetalPerformanceShaders' matrix product of 16-bit floats"

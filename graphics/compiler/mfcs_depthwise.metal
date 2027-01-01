@@ -8,7 +8,7 @@ using namespace metal;
 //
 // Apple's own linked functions still read the source and weights and write the result, as in
 // mfcs_conv2d.metal. mfcs.c (depthwise_dispatch) decides when this can stand in.
-// AIR: tests/graphics/mfcs/mip_air_gen.m -> mfcs_depthwise_air.h.
+// AIR: tests/graphics/mfcs/mip_air_gen.m -> mfcs_depthwise_air.h, mfcs_depthwise_fours_air.h.
 constant int ROWS = 4, KERNEL = 5, SPAN = 11;       // SPAN: most source rows the ROWS results can need
 // Fixed for each variant: mfcs.c puts the values into the code.
 struct Variant {
@@ -36,6 +36,9 @@ typedef constant MPSNDArrayKernelParameters *Arrays;
 [[visible]] float prefixPrimary_f(InOut io, Arrays arrays, uint4 position, uint buffers);
 [[visible]] float prefixSecondary_f(InOut io, Arrays arrays, uint4 position, uint buffers);
 [[visible]] void postfixPrimary_f(InOut io, Arrays arrays, uint4 position, uint buffers, float value);
+[[visible]] float4 prefixPrimary_4xf(InOut io, Arrays arrays, uint4 position, uint buffers);
+[[visible]] float4 prefixSecondary_4xf(InOut io, Arrays arrays, uint4 position, uint buffers);
+[[visible]] void postfixPrimary_4xf(InOut io, Arrays arrays, uint4 position, uint buffers, float4 value);
 
 // x, y, z, channel -> the arrays' order
 static uint4 order(uint axis, uint4 p) {
@@ -99,4 +102,50 @@ kernel void pectin_depthwise(device void *b0 [[buffer(0)]], device void *b1 [[bu
     for (int r = 0; r < ROWS; ++r)
         if (down + r < size.y)
             postfixPrimary_f(io, arrays, order(is.axis, uint4(x, down + r, z, channel)), is.buffers, sum[r]);
+}
+
+// 3 x 3 taps, and four channels side by side in memory: a thread reads and writes them at once, and makes COLUMNS
+// neighbours in a row from the same reads. 27 reads for 16 results, where the kernel above takes 27 for 4.
+// Written out, because arrays and loops would only become registers and code again once the variant's values are in.
+constant int COLUMNS = 4;
+
+static bool meets(constant Variant &is, int i) { return i == 0 || i == is.dilationX || i == 2 * is.dilationX; }
+
+// x: 16 times four channels, y: COLUMNS pixels, z: row
+kernel void pectin_depthwise_fours(device void *b0 [[buffer(0)]], device void *b1 [[buffer(1)]], device void *b2 [[buffer(2)]],
+                                   device void *b3 [[buffer(3)]], device void *b4 [[buffer(4)]], device void *b5 [[buffer(5)]],
+                                   device void *b6 [[buffer(6)]], device void *b7 [[buffer(7)]],
+                                   constant Variant &is [[buffer(21)]], Arrays arrays [[buffer(23)]],
+                                   constant MPSNDDWConvParameters &c [[buffer(29)]],
+                                   uint3 group_ [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    const uint3 group = simd_broadcast_first(group_);
+    const array<device void *, 8> buffers = { b0, b1, b2, b3, b4, b5, b6, b7 };
+    _MPSKernelInOut io;
+    io.buffers = buffers;
+    const int4 size = c.destination;
+    const int first = (group.x * 16 + lane) * 4, channel = min(first, size.w - 4), x = group.y * COLUMNS, y = group.z;
+    const int2 corner = int2(x * is.strideX, y * is.strideY) + c.offsets.xy - int2(is.dilationX, is.dilationY);
+    float4 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#define WEIGHT(i, j) prefixSecondary_4xf(io, arrays, uint4(channel, i, j, 0), is.buffers)
+#define ADD(s, i) { \
+        if ((i) == 0) s += v * w0; \
+        if ((i) == is.dilationX) s += v * w1; \
+        if ((i) == 2 * is.dilationX) s += v * w2; }
+#define COLUMN(i) \
+    if (meets(is, i) || meets(is, i - is.strideX) || meets(is, i - 2 * is.strideX) || meets(is, i - 3 * is.strideX)) { \
+        const int px = corner.x + i; \
+        float4 v = prefixPrimary_4xf(io, arrays, uint4(channel, clamp(px, 0, c.source.x - 1), row, 0), is.buffers); \
+        v = inside && px >= 0 && px < c.source.x ? v : float4(0.0f);        /* zeros around the image */ \
+        ADD(s0, i) ADD(s1, i - is.strideX) ADD(s2, i - 2 * is.strideX) ADD(s3, i - 3 * is.strideX) \
+    }
+#define ROW(j) { \
+        const int py = corner.y + j * is.dilationY, row = clamp(py, 0, c.source.y - 1); \
+        const bool inside = py >= 0 && py < c.source.y; \
+        const float4 w0 = WEIGHT(0, j), w1 = WEIGHT(1, j), w2 = WEIGHT(2, j); \
+        COLUMN(0) COLUMN(1) COLUMN(2) COLUMN(3) COLUMN(4) COLUMN(5) COLUMN(6) COLUMN(7) COLUMN(8) COLUMN(9) COLUMN(10) \
+        COLUMN(11) }
+    ROW(0) ROW(1) ROW(2)
+    if (first >= size.w) return;
+#define RESULT(i, s) if (x + i < size.x) postfixPrimary_4xf(io, arrays, uint4(channel, x + i, y, 0), is.buffers, s);
+    RESULT(0, s0) RESULT(1, s1) RESULT(2, s2) RESULT(3, s3)
 }

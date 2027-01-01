@@ -15,7 +15,8 @@ enum kind { CONVOLUTION, DEPTHWISE, PRODUCT };
 enum padding { SAME, VALID, UNEVEN };                     // UNEVEN: 2 left, 0 right, 1 above, 3 below
 // BIAS: added values and a ReLU, GROUPS: two groups, EACH: a group per channel. SHUFFLED, TURNED and FLAT change the
 // order of the result, FROM_TURNED that of the source. SEPARABLE: EACH between two 1 x 1 convolutions, from and to 64.
-enum extra { NOTHING, BIAS, GROUPS, EACH, SHUFFLED, TURNED, FLAT, FROM_TURNED, SEPARABLE };
+// ADDED: the same, and the first one adds values, which MPSGraph fuses into the function that reads the source.
+enum extra { NOTHING, BIAS, GROUPS, EACH, SHUFFLED, TURNED, FLAT, FROM_TURNED, SEPARABLE, ADDED };
 
 // For a product: width and height of the result, in is the length of the sums, out the number of matrices.
 static const struct layer {
@@ -60,6 +61,13 @@ static const struct layer {
     {CONVOLUTION, 80, 80, 192, 192, 3, 2, 1, SAME, true, EACH, false},
     {CONVOLUTION, 32, 18, 384, 384, 3, 1, 4, SAME, false, EACH, true},
     {CONVOLUTION, 40, 40, 384, 384, 3, 1, 1, SAME, false, SEPARABLE, true},
+    {CONVOLUTION, 40, 40, 384, 384, 3, 1, 1, SAME, false, ADDED, true},
+    {CONVOLUTION, 41, 23, 68, 68, 3, 2, 1, SAME, false, ADDED, true},
+    {CONVOLUTION, 41, 23, 68, 68, 3, 1, 3, SAME, false, ADDED, false},
+    {CONVOLUTION, 42, 23, 68, 68, 3, 2, 1, UNEVEN, false, ADDED, true},
+    {CONVOLUTION, 43, 23, 66, 66, 3, 1, 1, VALID, false, ADDED, true},
+    {CONVOLUTION, 39, 23, 20, 20, 3, 3, 2, SAME, true, ADDED, true},
+    {CONVOLUTION, 41, 23, 68, 68, 5, 1, 1, SAME, false, ADDED, true},
     {CONVOLUTION, 32, 18, 192, 192, 3, 1, 2, SAME, false, SEPARABLE, true},
     {CONVOLUTION, 80, 80, 192, 192, 3, 2, 1, SAME, false, SEPARABLE, true},
     {CONVOLUTION, 40, 40, 384, 384, 3, 1, 1, SAME, true, SEPARABLE, true},
@@ -91,7 +99,7 @@ static const struct layer {
 };
 static const char *const kKinds[] = {"convolution", "depthwise", "product"};
 static const char *const kExtras[] = {"", ", bias", ", 2 groups", ", a group per channel", ", pixel shuffle", ", turned result",
-                                      ", flat result", ", turned source", ", between 1 x 1"};
+                                      ", flat result", ", turned source", ", between 1 x 1", ", between 1 x 1 with bias"};
 
 static size_t count(NSArray<NSNumber *> *shape) {
     size_t n = 1;
@@ -122,8 +130,12 @@ static float *values(size_t n) {
     return v;
 }
 
+static bool separable(const struct layer *l) {
+    return l->extra == SEPARABLE || l->extra == ADDED;
+}
+
 static int groups_of(const struct layer *l) {
-    return l->kind == DEPTHWISE || l->extra == EACH || l->extra == SEPARABLE ? l->in : l->extra == GROUPS ? 2 : 1;
+    return l->kind == DEPTHWISE || l->extra == EACH || separable(l) ? l->in : l->extra == GROUPS ? 2 : 1;
 }
 
 static int result_side(const struct layer *l, int size, int padding) {
@@ -205,13 +217,15 @@ static void clamp6(float *v, size_t n) {
         v[i] = fminf(fmaxf(v[i], 0), 6);
 }
 
-// v: the source and the weights of the three layers
-static void separable_on_cpu(const struct layer *l, float *const v[4], int width, int height, float *out) {
+// v: the source, the weights of the three layers and the added values
+static void separable_on_cpu(const struct layer *l, float *const v[5], int width, int height, float *out) {
     const struct layer first = {CONVOLUTION, l->width, l->height, 64, l->in, 1, 1, 1, SAME, l->channels_first};
     const struct layer last = {CONVOLUTION, width, height, l->out, 64, 1, 1, 1, SAME, l->channels_first};
     const size_t n = (size_t)l->width * l->height * l->in, m = (size_t)width * height * l->out;
     float *a = malloc(n * 4), *b = malloc(m * 4);
     on_cpu(&first, v[0], v[1], NULL, l->width, l->height, a);
+    for (size_t i = 0; l->extra == ADDED && i < n; i++)
+        a[i] += v[4][l->channels_first ? i / (l->width * l->height) : i % l->in];
     clamp6(a, n);
     on_cpu(l, a, v[2], NULL, width, height, b);
     clamp6(b, m);
@@ -221,7 +235,7 @@ static void separable_on_cpu(const struct layer *l, float *const v[4], int width
 
 static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
     const MPSDataType type = l->is_float ? MPSDataTypeFloat32 : MPSDataTypeFloat16;
-    const int k = l->kernel, groups = l->kind == DEPTHWISE ? 1 : groups_of(l), in = l->extra == SEPARABLE ? 64 : l->in;
+    const int k = l->kernel, groups = l->kind == DEPTHWISE ? 1 : groups_of(l), in = separable(l) ? 64 : l->in;
     NSArray *shape_a, *shape_b, *shape_bias = @[ @1 ];
     if (l->kind == PRODUCT) {
         shape_a = @[ @(l->out), @(l->height), @(l->in) ];
@@ -232,7 +246,7 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
         shape_bias = l->channels_first ? @[ @1, @(l->out), @1, @1 ] : @[ @1, @1, @1, @(l->out) ];
     }
     float *a = values(count(shape_a)), *b = values(count(shape_b)), *bias = values(l->out);
-    float *fed = a, *first_weights = l->extra == SEPARABLE ? values(64 * l->in) : NULL, *last_weights = l->extra == SEPARABLE ? values(64 * l->out) : NULL;
+    float *fed = a, *first_weights = separable(l) ? values(64 * l->in) : NULL, *last_weights = separable(l) ? values(64 * l->out) : NULL;
     if (l->extra == FROM_TURNED) {
         fed = other_order(a, l->width, l->height, in, l->channels_first);
         shape_a = l->channels_first ? @[ @1, @(l->height), @(l->width), @(in) ] : @[ @1, @(in), @(l->height), @(l->width) ];
@@ -268,8 +282,12 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
         return [graph clampWithTensor:t minValueTensor:[graph constantWithScalar:0 dataType:type]
                        maxValueTensor:[graph constantWithScalar:6 dataType:type] name:nil];
     };
-    if (l->extra == SEPARABLE)
-        source = six(point(source, first_weights, 64, l->in));
+    if (separable(l)) {
+        source = point(source, first_weights, 64, l->in);
+        if (l->extra == ADDED)
+            source = [graph additionWithPrimaryTensor:source secondaryTensor:constant(bias, shape_bias) name:nil];
+        source = six(source);
+    }
     if (l->kind == PRODUCT) {
         MPSGraphTensor *second = [graph placeholderWithShape:shape_b dataType:type name:nil];
         feeds[second] = feed(b, shape_b);
@@ -301,7 +319,7 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
         result = [graph transposeTensor:result dimension:1 withDimension:3 name:nil];
     else if (l->extra == FLAT)
         result = [graph reshapeTensor:result withShape:@[ @1, @-1, @(l->out) ] name:nil];
-    else if (l->extra == SEPARABLE)
+    else if (separable(l))
         result = point(six(result), last_weights, l->out, 64);
 
     MPSGraphTensorData *done = [graph runWithMTLCommandQueue:queue feeds:feeds targetTensors:@[ result ]
@@ -313,10 +331,10 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
     NSMutableData *got = [NSMutableData dataWithLength:n * (l->is_float ? 4 : 2)];
     [done.mpsndarray readBytes:got.mutableBytes strideBytes:nil];
     float *want = malloc(n * sizeof(*want));
-    if (n != (size_t)width * height * (l->extra == SEPARABLE ? 64 : l->out))
+    if (n != (size_t)width * height * (separable(l) ? 64 : l->out))
         return printf("FAIL a result of %zu values\n", n), false;
-    if (l->extra == SEPARABLE)
-        separable_on_cpu(l, (float *const[]){a, first_weights, b, last_weights}, width, height, want);
+    if (separable(l))
+        separable_on_cpu(l, (float *const[]){a, first_weights, b, last_weights, bias}, width, height, want);
     else
         on_cpu(l, a, b, bias, width, height, want);
     if (l->extra == SHUFFLED || l->extra == TURNED) {
