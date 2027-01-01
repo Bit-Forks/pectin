@@ -350,6 +350,110 @@ unroll_loop(nir_loop *loop)
         return true;
 }
 
+/* Whether s has t's value when a == b */
+static bool
+unroll_same_if_equal(nir_scalar s, nir_scalar t, nir_scalar a, nir_scalar b, unsigned depth)
+{
+        s = nir_scalar_chase_movs(s);
+        t = nir_scalar_chase_movs(t);
+        if (nir_scalar_equal(s, t) || (nir_scalar_equal(s, a) && nir_scalar_equal(t, b)))
+                return true;
+        if (s.def->bit_size != t.def->bit_size)
+                return false;
+        if (nir_scalar_is_const(s) && nir_scalar_is_const(t))
+                return nir_scalar_as_uint(s) == nir_scalar_as_uint(t);
+        if (!nir_scalar_is_alu(s) || !nir_scalar_is_alu(t) || nir_scalar_alu_op(s) != nir_scalar_alu_op(t) || depth > 8)
+                return false;
+        const nir_op_info *op = &nir_op_infos[nir_scalar_alu_op(s)];
+        if (op->output_size)
+                return false;
+        for (unsigned i = 0; i < op->num_inputs; i++) {
+                if (op->input_sizes[i] ||
+                    !unroll_same_if_equal(nir_scalar_chase_alu_src(s, i), nir_scalar_chase_alu_src(t, i), a, b, depth + 1))
+                        return false;
+        }
+        return true;
+}
+
+/* "if (k != self) { ... a[k] ... }" in a loop: almost every turn takes the branch. It can't be made a select because
+ * a read could fault when the branch isn't taken. But if a[self] has been read before, a[k] can be read in any case.
+ */
+static bool
+unroll_flatten(nir_function_impl *impl, nir_if *nif)
+{
+        nir_block *then = nir_if_first_then_block(nif), *other = nir_if_first_else_block(nif);
+        nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+        const nir_scalar cond = nir_scalar_chase_movs(nir_get_scalar(nif->condition.ssa, 0));
+        if (then != nir_if_last_then_block(nif) || other != nir_if_last_else_block(nif) ||
+            !exec_list_is_empty(&other->instr_list) || !nir_scalar_is_alu(cond) || nir_scalar_alu_op(cond) != nir_op_ine)
+                return false;
+        const nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+        const nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+        unsigned instrs = 0, reads = 0;
+        nir_foreach_instr(instr, then) {
+                if (++instrs > UNROLL_MOST_INSTRS)
+                        return false;
+                if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const ||
+                    instr->type == nir_instr_type_undef)
+                        continue;
+                if (instr->type != nir_instr_type_intrinsic ||
+                    nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_ssbo || ++reads > 2)
+                        return false;
+                nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+                if (nir_intrinsic_access(in) & ACCESS_VOLATILE)
+                        return false;
+                bool safe = false;
+                nir_foreach_block(block, impl) {
+                        if (!nir_block_dominates(block, before))
+                                continue;
+                        nir_foreach_instr(earlier, block) {
+                                if (earlier->type != nir_instr_type_intrinsic)
+                                        continue;
+                                nir_intrinsic_instr *read = nir_instr_as_intrinsic(earlier);
+                                if (read->intrinsic != nir_intrinsic_load_ssbo ||
+                                    read->def.bit_size * read->def.num_components < in->def.bit_size * in->def.num_components ||
+                                    !unroll_same_if_equal(nir_get_scalar(in->src[0].ssa, 0), nir_get_scalar(read->src[0].ssa, 0), a, b, 0))
+                                        continue;
+                                const nir_scalar to = nir_get_scalar(read->src[1].ssa, 0), from = nir_get_scalar(in->src[1].ssa, 0);
+                                safe |= unroll_same_if_equal(from, to, a, b, 0) || unroll_same_if_equal(from, to, b, a, 0);
+                        }
+                }
+                if (!safe)
+                        return false;
+        }
+        if (!reads)
+                return false;
+        nir_foreach_instr_safe(instr, then)
+                nir_instr_move(nir_after_block_before_jump(before), instr);
+        return true;
+}
+
+static bool
+unroll_flatten_in_loops(nir_function_impl *impl, struct exec_list *list, bool in_loop)
+{
+        bool progress = false;
+        foreach_list_typed(nir_cf_node, node, node, list) {
+                if (node->type == nir_cf_node_if) {
+                        nir_if *nif = nir_cf_node_as_if(node);
+                        progress |= unroll_flatten_in_loops(impl, &nif->then_list, in_loop);
+                        progress |= unroll_flatten_in_loops(impl, &nif->else_list, in_loop);
+                        progress |= in_loop && unroll_flatten(impl, nif);
+                } else if (node->type == nir_cf_node_loop) {
+                        progress |= unroll_flatten_in_loops(impl, &nir_cf_node_as_loop(node)->body, true);
+                }
+        }
+        return progress;
+}
+
+/* Reads in a branch that depends on k != self, moved in front of it: nir_opt_peephole_select removes the branch then */
+bool
+v3d_flatten_reads(nir_shader *s)
+{
+        nir_function_impl *impl = nir_shader_get_entrypoint(s);
+        nir_metadata_require(impl, nir_metadata_dominance);
+        return nir_progress(unroll_flatten_in_loops(impl, &impl->body, false), impl, nir_metadata_control_flow);
+}
+
 /* Takes the first loop that fits. The control flow after it is new then, so the caller starts over. */
 static bool
 unroll_first(nir_function_impl *impl, struct exec_list *list, bool *loops)
