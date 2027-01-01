@@ -1,0 +1,221 @@
+// Convolutions, depthwise convolutions and matrix products of MPSGraph, as neural networks use them, in the shapes
+// that Pectin's own kernels do (graphics/compiler/mfcs_conv2d.metal, mfcs_depthwise.metal and mfcs_matmul.metal) and
+// in some that stay with Apple's. Every result is compared with a plain loop on the CPU. The error allowed is a part
+// of the largest value in the result: 2e-3 with 16-bit floats, 1e-5 with 32-bit. This program passes on an Apple GPU.
+// clang -O2 -fobjc-arc -framework Metal -framework MetalPerformanceShadersGraph -framework Foundation network_layers.m
+#import <Foundation/Foundation.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+#include <math.h>
+#include <stdio.h>
+
+enum kind { CONVOLUTION, DEPTHWISE, PRODUCT };
+enum padding { SAME, VALID, UNEVEN };                     // UNEVEN: 2 left, 0 right, 1 above, 3 below
+enum extra { NOTHING, BIAS, GROUPS };                     // added values and a ReLU, or two groups
+
+// For a product: width and height of the result, in is the length of the sums, out the number of matrices.
+static const struct layer {
+    enum kind kind;
+    int width, height, in, out, kernel, stride, dilation;
+    enum padding padding;
+    bool channels_first;
+    enum extra extra;
+    bool is_float;
+} kLayers[] = {
+    {CONVOLUTION, 64, 48, 32, 32, 3, 1, 1, SAME, false, NOTHING, false},
+    {CONVOLUTION, 64, 48, 3, 24, 3, 2, 1, SAME, false, NOTHING, false},
+    {CONVOLUTION, 61, 47, 24, 40, 3, 1, 1, VALID, false, BIAS, false},
+    {CONVOLUTION, 64, 48, 16, 16, 5, 1, 1, SAME, false, NOTHING, false},
+    {CONVOLUTION, 64, 48, 17, 19, 3, 1, 2, SAME, false, NOTHING, false},
+    {CONVOLUTION, 64, 48, 32, 32, 3, 1, 1, UNEVEN, false, BIAS, false},
+    {CONVOLUTION, 64, 48, 32, 32, 3, 1, 1, SAME, true, NOTHING, false},
+    {CONVOLUTION, 64, 48, 32, 32, 3, 2, 1, SAME, true, BIAS, false},
+    {CONVOLUTION, 64, 48, 32, 32, 1, 1, 1, SAME, false, NOTHING, false},
+    {CONVOLUTION, 64, 48, 30, 10, 1, 1, 1, SAME, false, BIAS, false},
+    {CONVOLUTION, 64, 48, 32, 32, 3, 1, 1, SAME, false, GROUPS, false},
+    {CONVOLUTION, 64, 48, 32, 32, 3, 1, 1, SAME, false, BIAS, true},
+    {CONVOLUTION, 3, 3, 32, 32, 3, 1, 1, SAME, false, NOTHING, false},
+    {CONVOLUTION, 128, 128, 3, 1, 7, 1, 1, SAME, false, BIAS, false},
+    {DEPTHWISE, 64, 48, 32, 32, 3, 1, 1, SAME, false, NOTHING, false},
+    {DEPTHWISE, 64, 48, 32, 32, 3, 2, 1, SAME, false, NOTHING, false},
+    {DEPTHWISE, 61, 47, 30, 30, 3, 1, 1, VALID, false, BIAS, false},
+    {DEPTHWISE, 64, 48, 32, 32, 5, 1, 1, SAME, false, NOTHING, false},
+    {DEPTHWISE, 64, 48, 32, 32, 5, 2, 1, SAME, false, NOTHING, false},
+    {DEPTHWISE, 64, 48, 32, 32, 3, 1, 2, SAME, false, NOTHING, false},
+    {DEPTHWISE, 64, 48, 32, 32, 3, 1, 1, SAME, true, NOTHING, false},
+    {DEPTHWISE, 64, 48, 32, 32, 3, 2, 1, SAME, true, NOTHING, false},
+    {DEPTHWISE, 61, 47, 30, 30, 3, 1, 1, VALID, true, BIAS, false},
+    {DEPTHWISE, 64, 48, 32, 32, 5, 1, 1, SAME, true, NOTHING, false},
+    {DEPTHWISE, 64, 48, 32, 32, 3, 1, 1, SAME, false, NOTHING, true},
+    {DEPTHWISE, 64, 48, 32, 32, 3, 1, 1, SAME, true, NOTHING, true},
+    {PRODUCT, 64, 64, 64, 1, .is_float = true},
+    {PRODUCT, 130, 77, 33, 1, .is_float = true},
+    {PRODUCT, 256, 256, 256, 1, .is_float = true},
+    {PRODUCT, 5, 5, 7, 1, .is_float = true},
+    {PRODUCT, 30, 50, 20, 3, .extra = BIAS, .is_float = true},
+    {PRODUCT, 128, 128, 64, 1},
+    {PRODUCT, 300, 196, 300, 1, .extra = BIAS},
+};
+static const char *const kKinds[] = {"convolution", "depthwise", "product"};
+
+static size_t count(NSArray<NSNumber *> *shape) {
+    size_t n = 1;
+    for (NSNumber *side in shape)
+        n *= side.unsignedIntValue;
+    return n;
+}
+
+static NSData *from_floats(const float *v, size_t n, bool is_float) {
+    NSMutableData *d = [NSMutableData dataWithLength:n * (is_float ? 4 : 2)];
+    for (size_t i = 0; i < n; i++) {
+        if (is_float)
+            ((float *)d.mutableBytes)[i] = v[i];
+        else
+            ((__fp16 *)d.mutableBytes)[i] = v[i];
+    }
+    return d;
+}
+
+// Values from -1 to 1 that a 16-bit float holds exactly
+static float *values(size_t n) {
+    static unsigned seed = 1;
+    float *v = malloc(n * sizeof(*v));
+    for (size_t i = 0; i < n; i++) {
+        seed = seed * 1103515245u + 12345u;
+        v[i] = (int)(seed >> 16 & 0x7ff) / 1024.f - 1;
+    }
+    return v;
+}
+
+static int before(const struct layer *l, int size, int result, bool down) {
+    if (l->padding != SAME)
+        return l->padding == VALID ? 0 : down ? 1 : 2;
+    return MAX((result - 1) * l->stride + (l->kernel - 1) * l->dilation + 1 - size, 0) / 2;
+}
+
+static void on_cpu(const struct layer *l, const float *a, const float *b, const float *bias, int width, int height, float *out) {
+    if (l->kind == PRODUCT) {
+        for (int m = 0; m < l->out; m++)
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++) {
+                    double sum = l->extra ? .5 : 0;
+                    for (int i = 0; i < l->in; i++)
+                        sum += (double)a[(m * height + y) * l->in + i] * b[(m * l->in + i) * width + x];
+                    out[(m * height + y) * width + x] = sum;
+                }
+        return;
+    }
+    const int groups = l->kind == DEPTHWISE ? l->in : l->extra == GROUPS ? 2 : 1, in = l->in / groups, k = l->kernel;
+    const int left = before(l, l->width, width, false), top = before(l, l->height, height, true);
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            for (int o = 0; o < l->out; o++) {
+                double sum = l->extra == BIAS ? bias[o] : 0;
+                for (int t = 0; t < k * k; t++) {
+                    const int sx = x * l->stride - left + t % k * l->dilation, sy = y * l->stride - top + t / k * l->dilation;
+                    if (sx < 0 || sy < 0 || sx >= l->width || sy >= l->height)
+                        continue;
+                    for (int i = 0; i < in; i++) {
+                        const int c = o / (l->out / groups) * in + i;
+                        sum += (double)b[(t * in + i) * l->out + o] *
+                               a[l->channels_first ? (c * l->height + sy) * l->width + sx : (sy * l->width + sx) * l->in + c];
+                    }
+                }
+                out[l->channels_first ? (o * height + y) * width + x : (y * width + x) * l->out + o] =
+                    l->extra == BIAS ? fmax(sum, 0) : sum;
+            }
+}
+
+static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
+    const MPSDataType type = l->is_float ? MPSDataTypeFloat32 : MPSDataTypeFloat16;
+    const int k = l->kernel, groups = l->extra == GROUPS ? 2 : 1;
+    NSArray *shape_a, *shape_b, *shape_bias = @[ @1 ];
+    if (l->kind == PRODUCT) {
+        shape_a = @[ @(l->out), @(l->height), @(l->in) ];
+        shape_b = @[ @(l->out), @(l->in), @(l->width) ];
+    } else {
+        shape_a = l->channels_first ? @[ @1, @(l->in), @(l->height), @(l->width) ] : @[ @1, @(l->height), @(l->width), @(l->in) ];
+        shape_b = l->kind == DEPTHWISE ? @[ @(k), @(k), @(l->in), @1 ] : @[ @(k), @(k), @(l->in / groups), @(l->out) ];
+        shape_bias = l->channels_first ? @[ @1, @(l->out), @1, @1 ] : @[ @1, @1, @1, @(l->out) ];
+    }
+    float *a = values(count(shape_a)), *b = values(count(shape_b)), *bias = values(l->out);
+
+    MPSGraph *graph = [MPSGraph new];
+    MPSGraphTensor *(^constant)(const float *, NSArray *) = ^(const float *v, NSArray *shape) {
+        return [graph constantWithData:from_floats(v, count(shape), l->is_float) shape:shape dataType:type];
+    };
+    MPSGraphTensorData *(^feed)(const float *, NSArray *) = ^(const float *v, NSArray *shape) {
+        NSData *d = from_floats(v, count(shape), l->is_float);
+        id<MTLBuffer> buffer = [queue.device newBufferWithBytes:d.bytes length:d.length options:0];
+        return [[MPSGraphTensorData alloc] initWithMTLBuffer:buffer shape:shape dataType:type];
+    };
+    MPSGraphTensor *source = [graph placeholderWithShape:shape_a dataType:type name:nil], *result;
+    NSMutableDictionary *feeds = [@{source : feed(a, shape_a)} mutableCopy];
+    const MPSGraphTensorNamedDataLayout layout =
+        l->channels_first ? MPSGraphTensorNamedDataLayoutNCHW : MPSGraphTensorNamedDataLayoutNHWC;
+    const MPSGraphPaddingStyle style = l->padding == SAME    ? MPSGraphPaddingStyleTF_SAME
+                                       : l->padding == VALID ? MPSGraphPaddingStyleTF_VALID
+                                                             : MPSGraphPaddingStyleExplicit;
+    if (l->kind == PRODUCT) {
+        MPSGraphTensor *second = [graph placeholderWithShape:shape_b dataType:type name:nil];
+        feeds[second] = feed(b, shape_b);
+        result = [graph matrixMultiplicationWithPrimaryTensor:source secondaryTensor:second name:nil];
+        if (l->extra)
+            result = [graph additionWithPrimaryTensor:result secondaryTensor:[graph constantWithScalar:.5 dataType:type] name:nil];
+    } else if (l->kind == DEPTHWISE) {
+        MPSGraphDepthwiseConvolution2DOpDescriptor *d = [MPSGraphDepthwiseConvolution2DOpDescriptor
+            descriptorWithStrideInX:l->stride strideInY:l->stride dilationRateInX:l->dilation dilationRateInY:l->dilation
+                        paddingLeft:2 paddingRight:0 paddingTop:1 paddingBottom:3 paddingStyle:style dataLayout:layout
+                      weightsLayout:MPSGraphTensorNamedDataLayoutHWIO];
+        result = [graph depthwiseConvolution2DWithSourceTensor:source weightsTensor:constant(b, shape_b) descriptor:d name:nil];
+    } else {
+        MPSGraphConvolution2DOpDescriptor *d = [MPSGraphConvolution2DOpDescriptor
+            descriptorWithStrideInX:l->stride strideInY:l->stride dilationRateInX:l->dilation dilationRateInY:l->dilation
+                             groups:groups paddingLeft:2 paddingRight:0 paddingTop:1 paddingBottom:3 paddingStyle:style
+                         dataLayout:layout weightsLayout:MPSGraphTensorNamedDataLayoutHWIO];
+        result = [graph convolution2DWithSourceTensor:source weightsTensor:constant(b, shape_b) descriptor:d name:nil];
+    }
+    if (l->extra == BIAS && l->kind != PRODUCT) {
+        result = [graph additionWithPrimaryTensor:result secondaryTensor:constant(bias, shape_bias) name:nil];
+        result = [graph reLUWithTensor:result name:nil];
+    }
+
+    MPSGraphTensorData *done = [graph runWithMTLCommandQueue:queue feeds:feeds targetTensors:@[ result ]
+                                            targetOperations:nil][result];
+    NSArray<NSNumber *> *shape = done.shape;
+    const bool first = l->channels_first || l->kind == PRODUCT;
+    const int width = shape[first ? shape.count - 1 : 2].intValue, height = shape[first ? shape.count - 2 : 1].intValue;
+    const size_t n = count(shape);
+    NSMutableData *got = [NSMutableData dataWithLength:n * (l->is_float ? 4 : 2)];
+    [done.mpsndarray readBytes:got.mutableBytes strideBytes:nil];
+    float *want = malloc(n * sizeof(*want));
+    on_cpu(l, a, b, bias, width, height, want);
+
+    double largest = 0, error = 0;
+    for (size_t i = 0; i < n; i++) {
+        const double v = l->is_float ? ((const float *)got.bytes)[i] : ((const __fp16 *)got.bytes)[i];
+        largest = fmax(largest, fabs(want[i]));
+        error = isfinite(v) ? fmax(error, fabs(v - want[i])) : INFINITY;
+        if (error == INFINITY)
+            break;
+    }
+    free(a), free(b), free(bias), free(want);
+    const bool ok = error <= largest * (l->is_float ? 1e-5 : 2e-3);
+    printf("%s %-11s %dx%d, %d to %d", ok ? "ok  " : "FAIL", kKinds[l->kind], l->width, l->height, l->in, l->out);
+    if (l->kind != PRODUCT)
+        printf(", kernel %d, stride %d, dilation %d, channels %s", k, l->stride, l->dilation, l->channels_first ? "first" : "last");
+    printf("%s, %s: error %.1e\n", l->extra == BIAS ? ", bias" : l->extra == GROUPS ? ", 2 groups" : "",
+           l->is_float ? "float" : "half", error / largest);
+    return ok;
+}
+
+int main(void) {
+    id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+    const int layers = sizeof(kLayers) / sizeof(kLayers[0]);
+    int failed = 0;
+    for (int i = 0; i < layers; i++)
+        @autoreleasepool {
+            failed += !run(queue, &kLayers[i]);
+        }
+    printf("%s: %d of %d layers wrong\n", failed ? "FAIL" : "PASS", failed, layers);
+    return failed != 0;
+}
