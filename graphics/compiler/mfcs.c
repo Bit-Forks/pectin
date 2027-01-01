@@ -20,6 +20,7 @@
 #include "air2nir.h"
 #include "mfcs_conv2d_air.h"
 #include "mfcs_conv2d_weights_air.h"
+#include "mfcs_conv2d_source_air.h"
 #include "mfcs_depthwise_air.h"
 #include "mfcs_filter_across_air.h"
 #include "mfcs_filter_down_air.h"
@@ -5408,10 +5409,15 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
  * sums in a shape V3D is good at, several times faster, and links the same functions of Apple's for
  * reading and writing the arrays. The buffers and parameters are those of Apple's kernel; where they
  * aren't what the replacement expects, Apple's kernel runs. */
-#define CONV2D_OUT 16         /* output channels per thread (mfcs_conv2d.metal OUT) */
-#define CONV2D_VARIANT 21     /* buffer slots: struct Variant, packed weights, */
+#define CONV2D_PIXELS 8       /* and ACROSS in mfcs_conv2d.metal */
+#define CONV2D_ACROSS 65535
+#define CONV2D_LAYOUT 20      /* buffer slots: struct Layout, struct Variant, packed weights (or what is packed now), */
+#define CONV2D_VARIANT 21
 #define CONV2D_PACKED 22
-#define CONV2D_ARRAYS 23      /* and Apple's array and convolution parameters */
+#define CONV2D_ARRAYS 23      /* Apple's array parameters, packed source, Apple's convolution parameters */
+#define CONV2D_SOURCE 24
+#define CONV2D_TAPS 25
+#define CONV2D_MAX_TAPS 256
 #define CONV2D_PARAMS 29
 
 struct conv2d_array {         /* MPSNDArrayKernelParameters */
@@ -5427,18 +5433,24 @@ struct conv2d_params {        /* the start of MPSNDArrayConvolution2DParams */
 };
 _Static_assert(sizeof(struct conv2d_array) == 80 && sizeof(struct conv2d_params) == 200, "MetalPerformanceShaders' layout");
 
+struct conv2d_layout {        /* struct Layout */
+   uint32_t source[2], destination[2];
+   int32_t first[2];
+   uint32_t width, rows, fours, across, places, threads, taps, channels, block, down, image;
+};
+enum conv2d_kernel { CONV2D_WEIGHTS, CONV2D_PACK_SOURCE, CONV2D_SUM, CONV2D_KERNELS };
 struct conv2d {
-   struct mfcs_pipeline *weights_any, *kernel_any;    /* before the variant's values are put in */
-   struct mfcs_pipeline *weights, *kernel[8];         /* kernel: by read4 | write4 << 1 | axis << 1 */
+   struct mfcs_pipeline *any[CONV2D_KERNELS];         /* before the variant's values are put in */
+   struct mfcs_pipeline *made[CONV2D_KERNELS][8];     /* by read4 | write4 << 1 | axis << 1 */
    uint32_t buffers;
-   bool half_weights;
 };
 struct conv2d_values {
    uint32_t variant[12];    /* struct Variant */
    bool read4, write4;
    uint32_t result;
 };
-/* packed weights, and the two dispatches that share them */
+/* packed weights and sources, and the dispatches that share them. A dispatch returns when the GPU is done with it, so
+ * holding the lock over all of them keeps other queues away. */
 static pthread_mutex_t g_packed_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mf_bo *g_packed;
 
@@ -5520,43 +5532,18 @@ conv2d_variant(const struct mfcs_pipeline *any, struct conv2d_values *v)
    return p;
 }
 
-/* Every read of the weights is a 16-bit float made 32-bit. */
-static bool
-conv2d_half_weights(nir_shader *s)
-{
-   bool any = false;
-   nir_foreach_function_impl(impl, s)
-      nir_foreach_block(block, impl)
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->intrinsic != nir_intrinsic_load_ssbo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) != 1)
-               continue;
-            if (in->def.bit_size != 16)
-               return false;
-            nir_foreach_use_including_if(use, &in->def) {
-               if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu ||
-                   nir_instr_as_alu(nir_src_use_instr(use))->op != nir_op_f2f32)
-                  return false;
-            }
-            any = true;
-         }
-   return any;
-}
-
 static void
 conv2d_free(struct conv2d *c)
 {
    if (!c)
       return;
-   struct mfcs_pipeline *const all[] = { c->weights_any, c->kernel_any, c->weights };
-   for (unsigned i = 0; i < ARRAY_SIZE(all); i++)
-      if (all[i])
-         pipeline_free(all[i]);
-   for (unsigned i = 0; i < ARRAY_SIZE(c->kernel); i++)
-      if (c->kernel[i])
-         pipeline_free(c->kernel[i]);
+   for (unsigned k = 0; k < CONV2D_KERNELS; k++) {
+      if (c->any[k])
+         pipeline_free(c->any[k]);
+      for (unsigned i = 0; i < ARRAY_SIZE(c->made[k]); i++)
+         if (c->made[k][i])
+            pipeline_free(c->made[k][i]);
+   }
    free(c);
 }
 
@@ -5597,17 +5584,19 @@ conv2d_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *
    if (!c)
       return NULL;
    c->buffers = buffers;
-   c->half_weights = conv2d_half_weights(p->tmpl);
+   static const struct { const void *air; size_t size; const char *name; } kernels[CONV2D_KERNELS] = {
+      [CONV2D_WEIGHTS] = { kMfcsConv2DWeightsAir, sizeof(kMfcsConv2DWeightsAir), MFCS_CONV2D_WEIGHTS_KERNEL },
+      [CONV2D_PACK_SOURCE] = { kMfcsConv2DSourceAir, sizeof(kMfcsConv2DSourceAir), MFCS_CONV2D_SOURCE_KERNEL },
+      [CONV2D_SUM] = { kMfcsConv2DAir, sizeof(kMfcsConv2DAir), MFCS_CONV2D_KERNEL },
+   };
    char err[320];
-   c->weights_any = pipeline_create(kMfcsConv2DWeightsAir, sizeof(kMfcsConv2DWeightsAir), MFCS_CONV2D_WEIGHTS_KERNEL, NULL, fns,
-                                    ARRAY_SIZE(fns), false, err, sizeof(err));
-   if (c->weights_any)
-      c->kernel_any = pipeline_create(kMfcsConv2DAir, sizeof(kMfcsConv2DAir), MFCS_CONV2D_KERNEL, NULL, fns, ARRAY_SIZE(fns),
-                                      false, err, sizeof(err));
-   if (!c->kernel_any) {
-      logf_("mfcs: %s stays Apple's: %s", p->name, err);
-      conv2d_free(c);
-      return NULL;
+   for (unsigned k = 0; k < CONV2D_KERNELS; k++) {
+      c->any[k] = pipeline_create(kernels[k].air, kernels[k].size, kernels[k].name, NULL, fns, ARRAY_SIZE(fns), false, err, sizeof(err));
+      if (!c->any[k]) {
+         logf_("mfcs: %s stays Apple's: %s", p->name, err);
+         conv2d_free(c);
+         return NULL;
+      }
    }
    return c;
 }
@@ -5652,40 +5641,98 @@ conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
    memcpy(&q, pb->bytes, sizeof(q));
    memcpy(a, ab->bytes, c->buffers * sizeof(a[0]));
    const uint64_t pixels = (uint64_t)q.destination[0] * q.destination[1], taps = (uint64_t)q.kernel_width * q.kernel_height;
-   const uint32_t blocks = DIV_ROUND_UP(q.output_channels, CONV2D_OUT);
-   const uint64_t weights = taps * q.input_channels * blocks * CONV2D_OUT * (c->half_weights ? 2 : 4);
    const int axis = conv2d_axis(a, &q, c->buffers - 1);
-   logf_("mfcs: convolution %ux%ux%u, %ux%u taps, groups %u, step %ux%u, to %ux%ux%u, images %u, %s weights, axis %d, groups %ux%ux%u",
+   logf_("mfcs: convolution %ux%ux%u, %ux%u taps, groups %u, step %ux%u, to %ux%ux%u, images %u, axis %d, groups %ux%ux%u",
          q.source[0], q.source[1], q.input_channels, q.kernel_width, q.kernel_height, q.groups, q.strides[0], q.strides[1],
-         q.destination[0], q.destination[1], q.output_channels, q.images, c->half_weights ? "half" : "float", axis, tgs[0], tgs[1], tgs[2]);
-   if (axis < 0 || q.groups != 1 || tgs[2] != q.images)
+         q.destination[0], q.destination[1], q.output_channels, q.images, axis, tgs[0], tgs[1], tgs[2]);
+   if (axis < 0 || q.groups != 1 || tgs[2] != q.images || !q.images || !q.strides[0] || !q.strides[1])
       return -1;
    /* The weights are read once more to put them in order. With few pixels that doesn't pay. */
-   if (pixels < 16 || pixels > 65535 * 16 || taps > 65535 || q.input_channels > 65535 || !weights || weights > 256u << 20)
+   if (pixels < 16 || pixels > 1u << 24 || !taps || taps > CONV2D_MAX_TAPS || q.input_channels > 65535 || q.output_channels > 65535)
       return -1;
 
-   struct conv2d_values v = { .variant = { c->buffers, c->half_weights }, .result = c->buffers - 1 };
-   v.read4 = axis == 0 && a[0].strides[0] == 1 && conv2d_by_four(bind, a, 0);
+   /* struct Layout. With 1 x 1 taps rows don't matter: one long row wastes no threads at its end. */
+   struct conv2d_layout l = { .source = { q.source[0], q.source[1] }, .destination = { q.destination[0], q.destination[1] } };
+   if (taps == 1 && q.strides[0] == 1 && q.strides[1] == 1 && !q.offsets[0] && !q.offsets[1] && q.source[0] == q.destination[0] &&
+       q.source[1] == q.destination[1]) {
+      l.source[0] = l.destination[0] = (uint32_t)pixels;
+      l.source[1] = l.destination[1] = 1;
+   }
+   const int64_t step = q.strides[0], from = q.offsets[0], to = from + (int64_t)(q.kernel_width - 1) * q.dilations[0];
+   if (llabs(from) > 65535 || to > 65535 || step > 65535 || q.strides[1] > 65535 || llabs((int64_t)q.offsets[1]) > 65535 ||
+       (q.kernel_height - 1) * (uint64_t)q.dilations[1] > 65535)
+      return -1;
+#define STEPS(x) ((int32_t)((x) >= 0 ? (x) / step : -((-(x) + step - 1) / step)))
+   l.across = DIV_ROUND_UP(l.destination[0], CONV2D_PIXELS);
+   l.first[0] = STEPS(from);
+   l.first[1] = q.offsets[1];
+   l.width = ALIGN_POT(l.across * CONV2D_PIXELS + (uint32_t)(STEPS(to) - l.first[0]), 4);
+   const uint64_t rows = (uint64_t)(l.destination[1] - 1) * q.strides[1] + (q.kernel_height - 1) * (uint64_t)q.dilations[1] + 1;
+   l.fours = DIV_ROUND_UP(q.output_channels, 4);
+   l.block = MIN2(l.fours, 16);
+   const uint32_t lanes = l.fours > 16 ? ALIGN_POT(l.fours, 16) : l.fours;
+   const uint64_t threads = (uint64_t)lanes * l.across * l.destination[1], weights = taps * q.input_channels * lanes;
+   if (rows * step > 65535 || threads > 1u << 30 || weights > 1u << 24)
+      return -1;
+   l.rows = (uint32_t)(rows * step);
+   l.threads = (uint32_t)threads;
+   l.taps = (uint32_t)taps;
+   l.channels = q.input_channels;
+   l.places = l.across * l.destination[1];
+   l.image = l.rows * l.channels * l.width;
+   l.down = q.strides[1] * (uint32_t)step * l.channels * l.width;
+   uint32_t starts[CONV2D_MAX_TAPS];
+   for (unsigned i = 0; i < taps; i++) {
+      const int64_t x = from + (int64_t)(i % q.kernel_width) * q.dilations[0], column = STEPS(x);
+      const int64_t row = (int64_t)(i / q.kernel_width) * q.dilations[1] * step + x - column * step;
+      starts[i] = (uint32_t)(row * l.channels * l.width + column - l.first[0]);
+   }
+#undef STEPS
+   const uint64_t weight_bytes = ALIGN_POT(weights * 16, 256), source_bytes = (uint64_t)q.images * l.rows * q.input_channels * l.width * 4;
+   if (weight_bytes + source_bytes > 256u << 20)
+      return -1;
+
+   for (unsigned i = 0; i < c->buffers; i++)
+      logf_("mfcs:   array %u: %u %u %u %u from %u %u %u %u, strides %u %u %u %u, at 0x%x", i, a[i].sizes[0], a[i].sizes[1], a[i].sizes[2],
+            a[i].sizes[3], a[i].offset[0], a[i].offset[1], a[i].offset[2], a[i].offset[3], a[i].strides[0], a[i].strides[1],
+            a[i].strides[2], a[i].strides[3], bind->buffers[i].offset);
+   struct conv2d_values v = { .result = c->buffers - 1 };
+   v.read4 = axis == 0 && a[0].strides[0] == 1 && q.input_channels % 4 == 0 && conv2d_by_four(bind, a, 0);
    v.write4 = axis == 0 && a[v.result].strides[0] == 1 && q.output_channels % 4 == 0;
    for (unsigned i = 2; i < c->buffers; i++)
       v.write4 &= conv2d_by_four(bind, a, i);
-   v.variant[2] = v.read4;
-   v.variant[3] = v.write4;
-   v.variant[4] = axis;
+   v.variant[0] = c->buffers;
+   v.variant[1] = v.read4;
+   v.variant[2] = v.write4;
+   v.variant[3] = axis;
    struct mfcs_bindings b = *bind;
+   b.buffers[CONV2D_LAYOUT] = (struct mfcs_buffer){ .bytes = (const void *)&l, .bytes_len = sizeof(l) };
+   b.buffers[CONV2D_TAPS] = (struct mfcs_buffer){ .bytes = (const void *)starts, .bytes_len = l.taps * 4 };
    int ok = -1;
    pthread_mutex_lock(&g_packed_lock);
-   struct mfcs_pipeline **kernel = &c->kernel[v.read4 | v.write4 << 1 | axis << 1];
-   if (!c->weights)
-      c->weights = conv2d_variant(c->weights_any, &v);
-   if (!*kernel)
-      *kernel = conv2d_variant(c->kernel_any, &v);
-   if (c->weights && *kernel && packed_reserve(weights, &b.buffers[CONV2D_PACKED])) {
-      const uint32_t simd[3] = { CONV2D_OUT, 1, 1 };
-      const uint32_t pack[3] = { DIV_ROUND_UP(q.input_channels, 2), (uint32_t)taps, blocks };
-      const uint32_t sum[3] = { DIV_ROUND_UP((uint32_t)pixels, 16), blocks, q.images };
-      ok = mfcs_dispatch(c->weights, &b, pack, simd, NULL, err, err_size) &&
-           mfcs_dispatch(*kernel, &b, sum, simd, NULL, err, err_size);
+   const unsigned variant = v.read4 | v.write4 << 1 | axis << 1;
+   bool all = true;
+   for (unsigned k = 0; k < CONV2D_KERNELS; k++) {
+      if (!c->made[k][variant])
+         c->made[k][variant] = conv2d_variant(c->any[k], &v);
+      all &= c->made[k][variant] != NULL;
+   }
+   if (all && packed_reserve(weight_bytes + source_bytes, &b.buffers[CONV2D_PACKED])) {
+      const uint32_t simd[3] = { 16, 1, 1 };
+#define GROUPS(n) { MIN2(DIV_ROUND_UP(n, 16), CONV2D_ACROSS), DIV_ROUND_UP(DIV_ROUND_UP(n, 16), CONV2D_ACROSS), 1 }
+      const uint32_t order_weights[3] = GROUPS((uint32_t)weights);
+      const uint32_t order_source[3] = { DIV_ROUND_UP(l.width / 4 * DIV_ROUND_UP(q.input_channels, 4), 16), l.rows, q.images };
+      uint32_t sum[3] = GROUPS(l.threads);
+#undef GROUPS
+      sum[2] = q.images;
+      struct mfcs_bindings s = b;
+      s.buffers[CONV2D_PACKED].offset += (uint32_t)weight_bytes;
+      s.buffers[CONV2D_PACKED].size -= (uint32_t)weight_bytes;
+      b.buffers[CONV2D_SOURCE] = s.buffers[CONV2D_PACKED];
+      ok = order_source[0] > 65535 ? -1 :
+           mfcs_dispatch(c->made[CONV2D_WEIGHTS][variant], &b, order_weights, simd, NULL, err, err_size) &&
+           mfcs_dispatch(c->made[CONV2D_PACK_SOURCE][variant], &s, order_source, simd, NULL, err, err_size) &&
+           mfcs_dispatch(c->made[CONV2D_SUM][variant], &b, sum, simd, NULL, err, err_size);
       packed_done();
    }
    pthread_mutex_unlock(&g_packed_lock);
