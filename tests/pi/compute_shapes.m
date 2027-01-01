@@ -83,6 +83,18 @@ enum { THREADS = 65536, GUARD = 4096 };                   // GUARD: words behind
         if (limit[0] == 1) s = r * 3; else s = r + 1; \
     }
 
+// Several values that depend on one comparison
+#define SELECTS \
+    float p = (float)(i[0] & 7), q = (float)(i[1] & 7); uint a = u[2], b = u[3]; \
+    if (i[0] < i[1]) { r += a; s ^= b * 3; a -= 5; b <<= 2; } \
+    if (u[0] > u[3]) { p += q; q = p * 3; r ^= b; } \
+    if (f[0] < f[1]) { p = q - p; s += a; } else { q += 2; b = ~a; } \
+    for (int k = 0; k < 6; ++k) { \
+        const int more = (r & 15) > (uint)k; \
+        r = more ? r + b : r ^ s; s = more ? a : s - r; q = more ? q + 1 : q; a = more ? a & b : a * 3; \
+    } \
+    s = s * 7 + a + b * 3 + (uint)(int)(p * 4 + q);
+
 // These walk through x and w. n turns or less, g is the thread. x starts at any multiple of four bytes.
 #define WALK \
     s = g; for (uint k = 0; k < n; k++) { s = s * 3 + x[g * stride + k] * w[k + from]; t = k ^ s; }
@@ -135,6 +147,33 @@ enum { THREADS = 65536, GUARD = 4096 };                   // GUARD: words behind
     for (uint y = g - n; y <= g + n; y++) s = s * 3 + x[y]; \
     for (uint y = g; y < g + n; y++) { t = t * 3 + x[y]; if ((t & 7) == from) break; }
 
+// Steps of 1 to 196 from each thread's own start to its own end, 0 to 9 turns. The end may come first.
+#define WALK_STRIDED \
+    const uint by = (n * 12 - 11 + from) & 255, first = g % (by * 2 + 1), end = g * 37 % (by * 9 + 1); \
+    for (uint k = first; k < end; k += by) s = s * 3 + x[k]; \
+    { uint k = first; do { t = t * 5 + x[k] * x[k + 9]; k += by; } while (k < end); }
+// The same for all but one element, as in a simulation of particles
+#define WALK_OTHERS \
+    const uint by = (n * 12 - 11 + from) & 255, end = by * (g % 10) + n, self = g % (by * 9); \
+    const uint me = x[self]; \
+    for (uint k = g % by; k < end; k += by) \
+        if (k != self) { const uint d = me - x[k]; if ((d & 12) != 0 && d > 99) { s += d; t ^= d * 3; } }
+// Threads leave these loops in different turns.
+#define WALK_BREAKS \
+    for (uint j = 0; j < n; j++) { \
+        for (uint k = 0; k < 9; k++) { \
+            s = s * 3 + k + j; if ((s & 7) == (g & 7)) break; \
+            t ^= s; if ((t & 31) == 5) continue; \
+            s += x[g + k]; \
+        } \
+        if ((s ^ g) % 11 == 3) break; \
+        if (g & 1) for (uint k = j; k < n + 2; k++) { \
+            t = t * 5 + k; if ((t >> 3 & 7) == (g >> 2 & 7)) break; \
+            s ^= x[t & 255]; \
+        } \
+        for (uint k = 0; k < n; k++) { if (k == (g & 15)) break; for (uint i = 0; i < stride; i++) t = t * 3 + (i ^ s); } \
+    }
+
 #define TEXT2(...) #__VA_ARGS__
 #define TEXT(...) TEXT2(__VA_ARGS__)
 static NSString *const kSource =
@@ -145,6 +184,7 @@ static NSString *const kSource =
      " const int4 i = ints[at]; const uint4 u = uint4(i); const float4 f = floats[at]; uint r = 0, s = 0;\\\n"
      " __VA_ARGS__ out[at] = uint2(r, s); }\n"
      "BODY(comparisons, " TEXT(COMPARISONS) ")\nBODY(loops, " TEXT(LOOPS) ")\nBODY(early_return, " TEXT(EARLY_RETURN) ")\n"
+     "BODY(selects, " TEXT(SELECTS) ")\n"
      "#define BYTES device const uchar *\n"
      "#define WALKS(name, access, ...) kernel void name(device uint *out [[buffer(0)]], constant int *limit [[buffer(1)]],\\\n"
      " access uint *x [[buffer(2)]], device const uint *w [[buffer(3)]], uint g [[thread_position_in_grid]]) {\\\n"
@@ -155,6 +195,8 @@ static NSString *const kSource =
      "WALKS(walk_window, device const, " TEXT(WALK_WINDOW) ")\nWALKS(walk_fixed, device const, " TEXT(WALK_FIXED) ")\n"
      "WALKS(walk_column, device const, " TEXT(WALK_COLUMN) ")\nWALKS(walk_row, device const, " TEXT(WALK_ROW) ")\n"
      "WALKS(walk_bytes, device const, " TEXT(WALK_BYTES) ")\nWALKS(walk_wrap, device const, " TEXT(WALK_WRAP) ")\n"
+     "WALKS(walk_strided, device const, " TEXT(WALK_STRIDED) ")\nWALKS(walk_others, device const, " TEXT(WALK_OTHERS) ")\n"
+     "WALKS(walk_breaks, device const, " TEXT(WALK_BREAKS) ")\n"
      "kernel void swap_pairs(device uint *out [[buffer(0)]], device const uint *in [[buffer(2)]],"
      " uint g [[thread_position_in_grid]]) {"
      " const uint a = in[g * 2], b = in[g * 2 + 1]; out[g * 2] = b; out[g * 2 + 1] = a; }\n"
@@ -229,14 +271,16 @@ static void on_cpu(int body, const int *i, const float *f, const int *limit, uin
         COMPARISONS
     } else if (body == 1) {
         LOOPS
-    } else {
+    } else if (body == 2) {
         EARLY_RETURN
+    } else {
+        SELECTS
     }
     out[0] = r, out[1] = s;
 }
 
 static int bodies(void) {
-    static NSString *const kNames[] = {@"comparisons", @"loops", @"early_return"};
+    static NSString *const kNames[] = {@"comparisons", @"loops", @"early_return", @"selects"};
     static const int kLimits[][8] = {{1, 2, 7, 3, 9, 5, 1, 2}, {0}, {2, 1, 1, 0, 1, 1, 2, 2}, {3, 3, 12, 20, 16, 8, 2, 1},
                                      {0, 4, 5, 4, 3, 2, 1, 1}, {1, 0, 2, 1, 40, 3, 0, 2}};
     id<MTLBuffer> ints = [gQueue.device newBufferWithLength:THREADS * 16 options:0];
@@ -247,19 +291,19 @@ static int bodies(void) {
         i[n] = rand() % 50 ? rand() % 5 - 2 : rand() % 2 ? INT32_MAX : INT32_MIN;
         f[n] = rand() % 40 ? rand() % 5 - 2 : rand() % 2 ? NAN : -0.f;
     }
-    for (int t = 0; t < 18; t++)
+    for (int t = 0; t < 24; t++)
         @autoreleasepool {
-            const int *limit = kLimits[t / 3];
+            const int *limit = kLimits[t / 4];
             id<MTLBuffer> out = [gQueue.device newBufferWithLength:THREADS * 8 options:0];
-            int wrong = !dispatch(kNames[t % 3], @[ out, ints, floats ], limit,
+            int wrong = !dispatch(kNames[t % 4], @[ out, ints, floats ], limit,
                                   MTLSizeMake(THREADS, 1, 1), MTLSizeMake(64, 1, 1));
             for (int n = 0; n < THREADS; n++) {
                 uint want[2];
-                on_cpu(t % 3, i + 4 * n, f + 4 * n, limit, want);
+                on_cpu(t % 4, i + 4 * n, f + 4 * n, limit, want);
                 wrong += memcmp(want, (const uint *)out.contents + 2 * n, sizeof(want)) != 0;
             }
             if (wrong)
-                printf("FAIL %s %d: %d of %d wrong\n", kNames[t % 3].UTF8String, t / 3, wrong, THREADS);
+                printf("FAIL %s %d: %d of %d wrong\n", kNames[t % 4].UTF8String, t / 4, wrong, THREADS);
             failed += wrong != 0;
         }
     return failed;
@@ -282,21 +326,25 @@ static void walk_on_cpu(int body, uint *x, const uint *w, const int *limit, uint
     case 6: { WALK_COLUMN break; }
     case 7: { WALK_ROW break; }
     case 8: { WALK_BYTES break; }
-    default: { WALK_WRAP break; }
+    case 9: { WALK_WRAP break; }
+    case 10: { WALK_STRIDED break; }
+    case 11: { WALK_OTHERS break; }
+    default: { WALK_BREAKS break; }
     }
     out[0] = s, out[1] = t;
 }
 
 static int walks(void) {
     static NSString *const kNames[] = {@"walk", @"walk_uneven", @"walk_nested", @"walk_stores", @"walk_window", @"walk_fixed",
-                                      @"walk_column", @"walk_row", @"walk_bytes", @"walk_wrap"};
+                                      @"walk_column", @"walk_row", @"walk_bytes", @"walk_wrap",
+                                      @"walk_strided", @"walk_others", @"walk_breaks"};
     enum { COUNT = 1000, VALUES = 40000 };
     id<MTLBuffer> w = [gQueue.device newBufferWithLength:4096 options:0];
     uint *weights = w.contents, *copy = malloc(VALUES * 4);
     for (uint i = 0; i < 1024; i++)
         weights[i] = (i * 40503u) ^ 5;
     int failed = 0;
-    for (int body = 0; body < 10; body++)
+    for (int body = 0; body < 13; body++)
         for (int n = 1; n <= (body == 5 ? 2 : 17); n++)
             for (int v = 0; v < 4; v++)
                 @autoreleasepool {
