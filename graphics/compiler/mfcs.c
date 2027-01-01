@@ -5387,6 +5387,18 @@ packed_reserve(uint64_t size, struct mfcs_buffer *b)
    return true;
 }
 
+/* A large one isn't kept. */
+static void
+packed_done(void)
+{
+   if (g_packed && g_packed->size > 64u << 20) {
+      pthread_mutex_lock(&g_lock);
+      mf_bo_destroy(&g_dev, g_packed);
+      g_packed = NULL;
+      pthread_mutex_unlock(&g_lock);
+   }
+}
+
 static bool
 conv2d_put_values(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
@@ -5603,6 +5615,7 @@ conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
       const uint32_t sum[3] = { DIV_ROUND_UP((uint32_t)pixels, 16), blocks, q.images };
       ok = mfcs_dispatch(c->weights, &b, pack, simd, NULL, err, err_size) &&
            mfcs_dispatch(*kernel, &b, sum, simd, NULL, err, err_size);
+      packed_done();
    }
    pthread_mutex_unlock(&g_packed_lock);
    return ok;

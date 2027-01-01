@@ -122,15 +122,16 @@ kernel void pectin_conv2d(device void *b0 [[buffer(0)]], device void *b1 [[buffe
     for (uint ky = 0; ky < c.kernelHeight; ++ky)
         for (uint kx = 0; kx < c.kernelWidth; ++kx) {
             const int2 p = corner + int2(kx, ky) * int2(c.dilations);
-            const float inside = all(p >= 0) && all(p < int2(c.source)) ? 1.0f : 0.0f;     // zeros around the image
+            const bool inside = all(p >= 0) && all(p < int2(c.source));         // zeros around the image
             uint4 at = uint4(0, uint2(clamp(p, int2(0), int2(c.source) - 1)), group.z);
             for (; at.x + 8 <= channels; at.x += 8, w += 8 * row) {
-                const float4 u = source4(is, io, arrays, at) * inside, v = source4(is, io, arrays, at + uint4(4, 0, 0, 0)) * inside;
+                const float4 u = select(0.0f, source4(is, io, arrays, at), inside);
+                const float4 v = select(0.0f, source4(is, io, arrays, at + uint4(4, 0, 0, 0)), inside);
                 for (uint i = 0; i < 4; ++i) add(is, s, u[i], w + i * row);
                 for (uint i = 0; i < 4; ++i) add(is, s, v[i], w + (4 + i) * row);
             }
             for (; at.x < channels; ++at.x, w += row)
-                add(is, s, prefixPrimary_f(io, arrays, order(is, at), is.buffers) * inside, w);
+                add(is, s, select(0.0f, prefixPrimary_f(io, arrays, order(is, at), is.buffers), inside), w);
         }
     if (y >= c.destination.y) return;
     const uint4 at = uint4(group.y * OUT, x, y, group.z);
