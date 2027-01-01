@@ -31,17 +31,17 @@ Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.j
 
 ### Device trees
 
-Every build uses all five device trees and all overlays. For a manual build, place them in `firmware/` under `PECTIN_INPUTS`, with the overlays in `firmware/overlays/`.
+Every build uses these files from [Raspberry Pi’s firmware](https://github.com/raspberrypi/firmware). They belong in `firmware/` under `PECTIN_INPUTS`. **`make device-trees` downloads the missing ones** in the [version that Pectin uses](../tools/prepare/sources.py) and keeps files that you changed.
 
 - `bcm2712-rpi-5-b.dtb`
 - `bcm2712d0-rpi-5-b.dtb`
 - `bcm2712-rpi-500.dtb`
 - `bcm2712-rpi-cm5-cm5io.dtb`
 - `bcm2712-rpi-cm5l-cm5io.dtb`
-- [`overlays/bcm2712d0.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/bcm2712d0.dtbo)
-- [`overlays/dwc2.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/dwc2.dtbo) for the [USB-C port](usb-c.md)
-- [`overlays/vc4-kms-dsi-generic.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/vc4-kms-dsi-generic.dtbo) for [displays on CAM/DISP](displays.md#displays-on-camdisp)
-- [`overlays/hifiberry-dac.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/hifiberry-dac.dtbo), [`overlays/i2s-dac.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/i2s-dac.dtbo), [`overlays/max98357a.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/max98357a.dtbo) and [`overlays/googlevoicehat-soundcard.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/googlevoicehat-soundcard.dtbo) for [sound cards on the header](header.md#sound)
+- `overlays/bcm2712d0.dtbo`
+- `overlays/dwc2.dtbo` for the [USB-C port](usb-c.md)
+- `overlays/vc4-kms-dsi-generic.dtbo` for [displays on CAM/DISP](displays.md#displays-on-camdisp)
+- `overlays/hifiberry-dac.dtbo`, `overlays/i2s-dac.dtbo`, `overlays/max98357a.dtbo` and `overlays/googlevoicehat-soundcard.dtbo` for [sound cards on the header](header.md#sound)
 
 Newer boards have the D0 revision of the BCM2712. Their firmware can load the same tree as on older boards, such as `bcm2712-rpi-5-b.dtb`, and then [applies `bcm2712d0.dtbo`](https://github.com/raspberrypi/rpi-eeprom/blob/master/firmware-2712/release-notes.md) from `BOOT/overlays/`. It corrects what differs on D0: the DMA requests of HDMI audio and SPI10, the pin controllers and the UART10 interrupt. Without the file, macOS gets the values of the older chip.
 
@@ -323,7 +323,6 @@ Loading a driver from a separate file on BOOT was the alternative. It needs memo
 
 | Symptom | Check |
 | --- | --- |
-| Missing device tree | Check that `PECTIN_INPUTS/firmware/` contains [all device trees and overlays](#device-trees). |
 | Kernel or archive rejected | Confirm the macOS build and original archive versions. The build checks their identities before proceeding. |
 | Signature or plug-in mismatch | Use the kernel and signed plug-in from the same build. Rebuild the pair if either component changed. |
 | Unexpected hardware name | `VirtualMac2,1` is the macOS model identifier. System Information also shows the Raspberry Pi product name. A model change can reset the [computer name](https://support.apple.com/guide/mac-help/mchlp2322/mac) and network preferences. |
