@@ -225,7 +225,7 @@ const char *obstacle() noexcept {
     if (bootdev::usb_c_host()) return "the USB-C port takes USB devices";
     if (nvme::behind_switch()) return "the SSD is behind a PCIe switch";
     if (sysinfo::memory_layout == sysinfo::MemoryLayout::changed)
-        return "it needs the default SDRAM_BANKLOW, not the faster memory of docs/memory.md";
+        return "it needs the default SDRAM_BANKLOW, see docs/memory.md";
     if (sysinfo::memory_layout == sysinfo::MemoryLayout::unknown) klog("[pectin:sleep] SDRAM_BANKLOW is unknown, deep sleep needs its default\n");
     return nullptr;
 }
