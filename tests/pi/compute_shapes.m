@@ -95,6 +95,24 @@ enum { THREADS = 65536, GUARD = 4096 };                   // GUARD: words behind
     } \
     s = s * 7 + a + b * 3 + (uint)(int)(p * 4 + q);
 
+// Arrays of a thread: a stack, bytes and 16-bit numbers, and one in a function that a loop calls
+#define DEEP \
+    uint a[20]; \
+    for (uint k = 0; k < 20; ++k) a[k] = v * (k + 3); \
+    for (uint k = 0; k < (n & 15); ++k) a[(v >> k) % 20] ^= a[k] + k; \
+    return a[v % 20] + a[n % 20];
+#define ARRAYS \
+    uint stack[32]; uchar bytes[40]; ushort shorts[24]; int top = 1; \
+    for (uint k = 0; k < 40; ++k) bytes[k] = (uchar)(u[1] * k); \
+    for (uint k = 0; k < 24; ++k) shorts[k] = (ushort)(u[2] + k * 999); \
+    stack[0] = u[0] * 77777 + 12345 * u[3] + (uint)limit[1]; \
+    for (uint k = 0; top > 0 && k < 60; ++k) { \
+        const uint v = stack[--top]; r = r * 5 + v; \
+        if (top < 30 && (v & 3) != 0) { stack[top++] = v >> 1; stack[top++] = v >> 2 ^ k; } \
+    } \
+    for (uint k = 0; k < 9; ++k) { bytes[(r >> k) % 40] += (uchar)(r >> k); shorts[(r >> k) % 24] ^= (ushort)(r * k); } \
+    for (uint k = 0; k < 4; ++k) s = s * 3 + deep(r >> k, u[2] + k) + bytes[(s + k) % 40] + shorts[(r + k) % 24];
+
 // These walk through x and w. n turns or less, g is the thread. x starts at any multiple of four bytes.
 #define WALK \
     s = g; for (uint k = 0; k < n; k++) { s = s * 3 + x[g * stride + k] * w[k + from]; t = k ^ s; }
@@ -174,17 +192,27 @@ enum { THREADS = 65536, GUARD = 4096 };                   // GUARD: words behind
         for (uint k = 0; k < n; k++) { if (k == (g & 15)) break; for (uint i = 0; i < stride; i++) t = t * 3 + (i ^ s); } \
     }
 
+// The mean of a different number of pixels for each thread, in four sums
+#define WALK_BOX \
+    const int gx = g % 40, gy = g / 40, h = n; uint p = 0, q = 0, a = 0, b = 0, c = 0; \
+    for (int y = clamp(gy - h, 0, 24); y <= clamp(gy + h, 0, 24); y++) \
+        for (int i = clamp(gx - h, 0, 39); i <= clamp(gx + h, 0, 39); i++) { \
+            const uint v = x[y * 40 + i]; p += v & 255; q += v >> 8 & 255; a += v >> 16 & 255; b += v >> 24; c++; \
+        } \
+    s = p / c + (q / c << 8); t = a / c + (b / c << 8);
+
 #define TEXT2(...) #__VA_ARGS__
 #define TEXT(...) TEXT2(__VA_ARGS__)
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
+     "static uint deep(uint v, uint n) { " TEXT(DEEP) " }\n"
      "#define BODY(name, ...) kernel void name(device uint2 *out [[buffer(0)]], constant int *limit [[buffer(1)]],\\\n"
      " device const int4 *ints [[buffer(2)]], device const float4 *floats [[buffer(3)]],\\\n"
      " uint at [[thread_position_in_grid]]) {\\\n"
      " const int4 i = ints[at]; const uint4 u = uint4(i); const float4 f = floats[at]; uint r = 0, s = 0;\\\n"
      " __VA_ARGS__ out[at] = uint2(r, s); }\n"
      "BODY(comparisons, " TEXT(COMPARISONS) ")\nBODY(loops, " TEXT(LOOPS) ")\nBODY(early_return, " TEXT(EARLY_RETURN) ")\n"
-     "BODY(selects, " TEXT(SELECTS) ")\n"
+     "BODY(selects, " TEXT(SELECTS) ")\nBODY(arrays, " TEXT(ARRAYS) ")\n"
      "#define BYTES device const uchar *\n"
      "#define WALKS(name, access, ...) kernel void name(device uint *out [[buffer(0)]], constant int *limit [[buffer(1)]],\\\n"
      " access uint *x [[buffer(2)]], device const uint *w [[buffer(3)]], uint g [[thread_position_in_grid]]) {\\\n"
@@ -196,10 +224,26 @@ static NSString *const kSource =
      "WALKS(walk_column, device const, " TEXT(WALK_COLUMN) ")\nWALKS(walk_row, device const, " TEXT(WALK_ROW) ")\n"
      "WALKS(walk_bytes, device const, " TEXT(WALK_BYTES) ")\nWALKS(walk_wrap, device const, " TEXT(WALK_WRAP) ")\n"
      "WALKS(walk_strided, device const, " TEXT(WALK_STRIDED) ")\nWALKS(walk_others, device const, " TEXT(WALK_OTHERS) ")\n"
-     "WALKS(walk_breaks, device const, " TEXT(WALK_BREAKS) ")\n"
+     "WALKS(walk_breaks, device const, " TEXT(WALK_BREAKS) ")\nWALKS(walk_box, device const, " TEXT(WALK_BOX) ")\n"
      "kernel void swap_pairs(device uint *out [[buffer(0)]], device const uint *in [[buffer(2)]],"
      " uint g [[thread_position_in_grid]]) {"
      " const uint a = in[g * 2], b = in[g * 2 + 1]; out[g * 2] = b; out[g * 2 + 1] = a; }\n"
+     // each sum gets many numbers, most of them 0
+     "kernel void totals(device atomic_uint *out [[buffer(0)]], constant uint *n [[buffer(1)]], device const uint *in [[buffer(2)]],"
+     " threadgroup atomic_uint *bins [[threadgroup(0)]], uint g [[thread_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {"
+     " for (uint k = i; k < 64; k += 16) atomic_store_explicit(bins + k, 0, memory_order_relaxed);"
+     " threadgroup_barrier(mem_flags::mem_threadgroup);"
+     " atomic_fetch_add_explicit(bins + in[g] % 64, in[g], memory_order_relaxed);"
+     " threadgroup_barrier(mem_flags::mem_threadgroup);"
+     " for (uint k = i; k < 64; k += 16)"
+     "  atomic_fetch_add_explicit(out + k, atomic_load_explicit(bins + k, memory_order_relaxed), memory_order_relaxed);"
+     " atomic_fetch_or_explicit(out + 64 + g % n[0], in[g], memory_order_relaxed);"
+     " atomic_fetch_xor_explicit(out + 128 + g % n[0], in[g], memory_order_relaxed);"
+     " atomic_fetch_max_explicit(out + 192 + g % n[0], in[g], memory_order_relaxed);"
+     " atomic_fetch_min_explicit(out + 256 + g % n[0], in[g], memory_order_relaxed);"
+     " atomic_fetch_and_explicit(out + 320 + g % n[0], in[g] | 0xff0, memory_order_relaxed);"
+     " const uint before = atomic_fetch_add_explicit(out + 384, in[g], memory_order_relaxed);"   // its result is used
+     " atomic_fetch_max_explicit(out + 385, before, memory_order_relaxed); }\n"
      // adds 1 to the thread's own word, and more if its positions don't agree
      "kernel void grid(device atomic_uint *out [[buffer(0)]], constant uint3 *sizes [[buffer(1)]],"
      " uint3 at [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]],"
@@ -229,6 +273,7 @@ static bool dispatch_at(NSString *name, NSArray<id<MTLBuffer>> *buffers, const N
         [encoder setBytes:bytes length:32 atIndex:1];
         for (NSUInteger i = 0; i < buffers.count; i++)
             [encoder setBuffer:buffers[i] offset:i < 2 ? offset[i] : 0 atIndex:i ? i + 1 : 0];
+        [encoder setThreadgroupMemoryLength:256 atIndex:0];
         [encoder dispatchThreads:grid threadsPerThreadgroup:group];
         [encoder endEncoding];
         [commands commit];
@@ -264,6 +309,9 @@ static int grids(void) {
     return failed;
 }
 
+typedef uint8_t uchar;
+static uint deep(uint v, uint n) { DEEP }
+
 static void on_cpu(int body, const int *i, const float *f, const int *limit, uint *out) {
     const uint u[4] = {i[0], i[1], i[2], i[3]};
     uint r = 0, s = 0;
@@ -273,14 +321,16 @@ static void on_cpu(int body, const int *i, const float *f, const int *limit, uin
         LOOPS
     } else if (body == 2) {
         EARLY_RETURN
-    } else {
+    } else if (body == 3) {
         SELECTS
+    } else {
+        ARRAYS
     }
     out[0] = r, out[1] = s;
 }
 
 static int bodies(void) {
-    static NSString *const kNames[] = {@"comparisons", @"loops", @"early_return", @"selects"};
+    static NSString *const kNames[] = {@"comparisons", @"loops", @"early_return", @"selects", @"arrays"};
     static const int kLimits[][8] = {{1, 2, 7, 3, 9, 5, 1, 2}, {0}, {2, 1, 1, 0, 1, 1, 2, 2}, {3, 3, 12, 20, 16, 8, 2, 1},
                                      {0, 4, 5, 4, 3, 2, 1, 1}, {1, 0, 2, 1, 40, 3, 0, 2}};
     id<MTLBuffer> ints = [gQueue.device newBufferWithLength:THREADS * 16 options:0];
@@ -291,19 +341,19 @@ static int bodies(void) {
         i[n] = rand() % 50 ? rand() % 5 - 2 : rand() % 2 ? INT32_MAX : INT32_MIN;
         f[n] = rand() % 40 ? rand() % 5 - 2 : rand() % 2 ? NAN : -0.f;
     }
-    for (int t = 0; t < 24; t++)
+    for (int t = 0; t < 30; t++)
         @autoreleasepool {
-            const int *limit = kLimits[t / 4];
+            const int *limit = kLimits[t / 5];
             id<MTLBuffer> out = [gQueue.device newBufferWithLength:THREADS * 8 options:0];
-            int wrong = !dispatch(kNames[t % 4], @[ out, ints, floats ], limit,
+            int wrong = !dispatch(kNames[t % 5], @[ out, ints, floats ], limit,
                                   MTLSizeMake(THREADS, 1, 1), MTLSizeMake(64, 1, 1));
             for (int n = 0; n < THREADS; n++) {
                 uint want[2];
-                on_cpu(t % 4, i + 4 * n, f + 4 * n, limit, want);
+                on_cpu(t % 5, i + 4 * n, f + 4 * n, limit, want);
                 wrong += memcmp(want, (const uint *)out.contents + 2 * n, sizeof(want)) != 0;
             }
             if (wrong)
-                printf("FAIL %s %d: %d of %d wrong\n", kNames[t % 4].UTF8String, t / 4, wrong, THREADS);
+                printf("FAIL %s %d: %d of %d wrong\n", kNames[t % 5].UTF8String, t / 5, wrong, THREADS);
             failed += wrong != 0;
         }
     return failed;
@@ -329,7 +379,8 @@ static void walk_on_cpu(int body, uint *x, const uint *w, const int *limit, uint
     case 9: { WALK_WRAP break; }
     case 10: { WALK_STRIDED break; }
     case 11: { WALK_OTHERS break; }
-    default: { WALK_BREAKS break; }
+    case 12: { WALK_BREAKS break; }
+    default: { WALK_BOX break; }
     }
     out[0] = s, out[1] = t;
 }
@@ -337,14 +388,15 @@ static void walk_on_cpu(int body, uint *x, const uint *w, const int *limit, uint
 static int walks(void) {
     static NSString *const kNames[] = {@"walk", @"walk_uneven", @"walk_nested", @"walk_stores", @"walk_window", @"walk_fixed",
                                       @"walk_column", @"walk_row", @"walk_bytes", @"walk_wrap",
-                                      @"walk_strided", @"walk_others", @"walk_breaks"};
+                                      @"walk_strided", @"walk_others", @"walk_breaks",
+                                      @"walk_box"};
     enum { COUNT = 1000, VALUES = 40000 };
     id<MTLBuffer> w = [gQueue.device newBufferWithLength:4096 options:0];
     uint *weights = w.contents, *copy = malloc(VALUES * 4);
     for (uint i = 0; i < 1024; i++)
         weights[i] = (i * 40503u) ^ 5;
     int failed = 0;
-    for (int body = 0; body < 13; body++)
+    for (int body = 0; body < 14; body++)
         for (int n = 1; n <= (body == 5 ? 2 : 17); n++)
             for (int v = 0; v < 4; v++)
                 @autoreleasepool {
@@ -367,6 +419,35 @@ static int walks(void) {
                     failed += wrong != 0;
                 }
     free(copy);
+    return failed;
+}
+
+static int totals(void) {
+    int failed = 0;
+    for (int n = 1; n <= 64; n *= 4)
+        @autoreleasepool {
+            id<MTLBuffer> out = [gQueue.device newBufferWithLength:400 * 4 options:0];
+            id<MTLBuffer> in = [gQueue.device newBufferWithLength:4096 * 4 options:0];
+            uint *value = in.contents, want[400] = {0};
+            memset((uint *)out.contents + 256, 0xff, 128 * 4);
+            memset(want + 256, 0xff, 128 * 4);
+            for (uint g = 0; g < 4096; g++) {
+                const uint v = value[g] = rand() % 8 ? 0 : rand() & 0xffff, k = g % n;
+                want[v % 64] += v;
+                want[64 + k] |= v;
+                want[128 + k] ^= v;
+                want[192 + k] = max(want[192 + k], v);
+                want[256 + k] = v < want[256 + k] ? v : want[256 + k];
+                want[320 + k] &= v | 0xff0;
+                want[384] += v;
+            }
+            bool right = dispatch(@"totals", @[ out, in ], (const int[8]){n}, MTLSizeMake(4096, 1, 1), MTLSizeMake(16, 1, 1));
+            const uint *got = out.contents, largest = got[385];
+            right = right && !memcmp(got, want, 385 * 4) && largest <= want[384] && largest > want[384] / 2;
+            if (!right)
+                printf("FAIL totals of %d\n", n);
+            failed += !right;
+        }
     return failed;
 }
 
@@ -395,7 +476,7 @@ int main(void) {
             return 1;
         }
         gPipelines = [NSMutableDictionary dictionary];
-        const int failed = grids() + bodies() + walks() + in_place();
+        const int failed = grids() + bodies() + walks() + totals() + in_place();
         printf("%s: %d of %d cases wrong\n", failed ? "FAIL" : "PASS", failed, gCases);
         return failed != 0;
     }
