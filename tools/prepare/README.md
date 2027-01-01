@@ -40,10 +40,6 @@ Leave FileVault off and don’t install macOS updates, because the Pi may not st
 
 This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault.
 
-## Faster memory
-
-macOS runs faster with a [different memory setting in the bootloader](../../docs/memory.md). You set it once per Pi.
-
 ## Sign-in and SSH
 
 To pre-create an administrator named `pectin`, sign in automatically at startup and allow SSH, run
