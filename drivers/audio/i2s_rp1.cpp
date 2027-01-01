@@ -96,8 +96,10 @@ bool prepare(bool record, WrapHandler on_wrap, void *context) noexcept {
     g.on_wrap = on_wrap;
     g.context = context;
     if (g.io.map(rp1::base() + kBlockOffset, 0x1000) && g.clock.map(rp1::base() + kClockOffset, bit_clock::kBytes) &&
-        g.pll.map(rp1::base() + kPllOffset, pll::kBytes) && open(g.out, kSender) && (!record || open(g.in, kReceiver)))
+        g.pll.map(rp1::base() + kPllOffset, pll::kBytes) && open(g.out, kSender) && (!record || open(g.in, kReceiver))) {
+        rp1::prioritize(); // Otherwise a busy GPU makes gaps in the sound.
         return true;
+    }
     close(g.out);
     close(g.in);
     return false;

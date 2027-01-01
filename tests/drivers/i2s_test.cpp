@@ -233,6 +233,8 @@ void model_write(uint64_t address, uint32_t value) {
 
 namespace rp1 {
 uint64_t base() noexcept { return kRp1; }
+unsigned g_prioritized;
+void prioritize() noexcept { ++g_prioritized; }
 namespace msi {
 bool prepare(uint64_t base) { return base == kRp1; }
 bool route(unsigned line, unsigned vector, Trigger trigger, unsigned) {
@@ -601,13 +603,14 @@ int main(int argc, char **argv) {
                   volume::to_float(4194304, 24) == 0x3f000000 && volume::to_float(-1, 24) == 0xb4000000);
     g_card = {i2s::Kind::none, true, false, 0};
     i2s_audio::register_device();
-    assert(!family.device && !rp1_model.routed); // Without a card nothing is touched.
+    assert(!family.device && !rp1_model.routed && !rp1::g_prioritized); // Without a card nothing is touched.
     std::vector<uint32_t> rates;
     if (card == "hifiberry-dac") { g_card.kind = i2s::Kind::hifiberry_dac; rates = {44100, 48000, 96000, 192000}; }
     else if (card == "i2s-dac") { g_card.kind = i2s::Kind::i2s_dac; rates = {44100, 48000, 88200, 96000, 176400, 192000}; }
     else if (card == "max98357a") { g_card.kind = i2s::Kind::max98357a; rates = {44100, 48000, 88200, 96000}; }
     else if (card == "voicehat") { g_card.kind = i2s::Kind::voicehat; rates = {48000}; }
     i2s_audio::register_device();
+    assert(rp1::g_prioritized == 1);
     assert(family.engine && family.hz == 48000 && family.frames == kRingFrames && family.transport == 'othr');
     const bool records = card == "voicehat";
     assert(family.streams.size() == (records ? 2 : 1));

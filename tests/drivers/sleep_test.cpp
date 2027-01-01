@@ -107,6 +107,7 @@ static void check_link() {
     board.set_up();
     board.waited = 0;
     const auto regs = board.regs, device = board.device;
+    for (const uint32_t offset : {0x40a0, 0x4164, 0x4168, 0x416c, 0xa20}) assert(regs.count(offset)); // RP1's priorities
     link::Settings settings{};
     assert(settings.save(board.rc) && settings.saved());
     assert(board.regs == regs); // selectors are back

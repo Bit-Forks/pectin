@@ -51,6 +51,9 @@ bool kpi_IORegistryEntry_setPropU64(void *, const char *, uint64_t, unsigned) { 
 bool kpi_IORegistryEntry_setPropBool(void *, const char *key, bool value) { return flags[key] = value; }
 }
 
+static uint32_t priorities = 0xbbaa9888;
+uint32_t bootdev::rp1_priorities() noexcept { return priorities; }
+
 int main(int, char **argv) {
     const std::string order = argv[1];
     MmioRegion host;
@@ -107,6 +110,16 @@ int main(int, char **argv) {
     }
     if (order == "usb") assert(rp1::msi::prepare(rp1::acquire().base));
     rp1::initialize();
+    // The firmware's priorities stay until a driver asks for others, and if its tree has none.
+    if (order == "moved") {
+        priorities = 0;
+        rp1::prioritize();
+    }
+    assert(!host.rd32(0x40a0) && !host.rd32(0x416c) && !host.rd32(0x4168) && !host.rd32(0x4164) && !host.rd32(0xa20));
+    if (order == "board") {
+        rp1::prioritize();
+        assert(host.rd32(0x40a0) == 1u << 5 && host.rd32(0x4168) == priorities && host.rd32(0x4164) == priorities);
+    }
     assert(registered && rp1::provider() && reported == (order == "usb"));
     if (order == "off") {   // MSI-X stays off if something else already set it up
         config(0x40, (60u << 16) | rp1::pci::msixId | rp1::pci::msixEnabled);

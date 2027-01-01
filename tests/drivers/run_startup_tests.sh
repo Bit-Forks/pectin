@@ -20,3 +20,6 @@ done
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
     "$@" tests/drivers/rp1_service_test.cpp -o "$work/rp1"
 for order in usb board off moved short overlap split invalid-bus; do "$work/rp1" "$order"; done
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+    "$@" tests/drivers/dsi_start_test.cpp -o "$work/dsi"
+"$work/dsi"

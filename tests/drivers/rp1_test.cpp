@@ -1,5 +1,6 @@
 #include "rp1_endpoint.hpp"
 #include "rp1_msi.hpp"
+#include "rp1_qos.hpp"
 #include "requests.hpp"
 #include <initializer_list>
 #include <cassert>
@@ -68,6 +69,30 @@ static void check_message_window() {
     }
 }
 
+static void check_priorities() {
+    struct Host {
+        uint32_t regs[0x4200 / 4]{};
+        unsigned writes = 0;
+        uint32_t rd32(unsigned offset) const { return regs[offset / 4]; }
+        void wr32(unsigned offset, uint32_t value) {
+            regs[offset / 4] = value;
+            ++writes;
+        }
+    };
+    constexpr uint32_t map = 0xbbaa9888;
+    Host host;
+    assert(!rp1::enable_priorities(host, map) && !host.writes);
+    host.regs[platform::kPcieMiscPcieStatus / 4] = platform::kPcieLinkReady;
+    host.regs[0x416c / 4] = 0xcf;
+    host.regs[0x40a0 / 4] = 0x84;
+    host.regs[0xa20 / 4] = 0x20;
+    assert(!rp1::enable_priorities(host, 0) && !host.writes);
+    assert(rp1::enable_priorities(host, map));
+    assert(host.rd32(0x4168) == map && host.rd32(0x4164) == map);
+    assert(host.rd32(0x416c) == 0x384f && host.rd32(0x40a0) == 0xa4);
+    assert(host.rd32(0xa20) == 0x70020 && host.writes == 5);
+}
+
 static void check_interrupts() {
     using namespace rp1::msi;
     Registers table, apbs, mip;
@@ -119,6 +144,7 @@ static void check_interrupts() {
 
 int main() {
     check_message_window();
+    check_priorities();
     check_interrupts();
     Bridge h;
     auto ep = h.inspect();
