@@ -294,7 +294,7 @@ macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with
 
 `sudo pmset schedule wake "12/31/2026 08:00:00"`, `sudo pmset repeat wake MTWRF 08:00:00` and apps can wake a sleeping Pi, as on a Mac. The screen turns on for a wake set with `pmset`.
 
-macOS also wakes the Pi for its own upkeep, such as renewing its network address, with the screen off. A Mac does the same. macOS passes only the earliest of all these wakes to the [clock driver](../drivers/rtc/rtc_bcm2712.cpp), so a driver that ignored the upkeep would miss later wakes set by the user. The [EL2 code](../kernel/shim/el2.c) compares the time with the timer’s counter while the Pi sleeps and needs no alarm of the clock chip. A [deep sleep](sleep.md#requirements-and-limits) doesn’t end that way.
+macOS also wakes the Pi for its own upkeep, such as renewing its network address, with the screen off. A Mac does the same. macOS passes only the earliest of all these wakes to the [clock driver](../drivers/rtc/rtc_bcm2712.cpp), so a driver that ignored the upkeep would miss later wakes set by the user. The [EL2 code](../kernel/shim/el2.c) compares the time with the timer’s counter while the Pi sleeps and needs no alarm of the clock chip. In a [deep sleep](sleep.md#how-it-works) no core runs, so there the alarm of the clock chip ends it.
 
 #### Wake on LAN
 
