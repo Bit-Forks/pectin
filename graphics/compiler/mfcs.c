@@ -27,6 +27,9 @@
 #include "mfcs_matmul_half_air.h"
 #include "mfcs_matmul_pack_air.h"
 #include "mfcs_matmul_pack_half_air.h"
+#include "mfcs_matmul_pad_air.h"
+#include "mfcs_matmul_pad_half_air.h"
+#include "mfcs_matmul_padded_half_air.h"
 #include "mfv3d.h"
 #include "mfv3d_iokit.h"
 
@@ -5812,7 +5815,9 @@ struct matmul_params {        /* MPSMatrixMulParameters */
 };
 #define MATMUL_PARAMS 4
 #define MATMUL_PACKED 5
-static struct mfcs_pipeline *g_matmul[2], *g_matmul_pack[2];      /* of floats, of halves */
+#define MATMUL_ROWS 8            /* ROWS in mfcs_matmul.metal */
+enum matmul_kernel { MATMUL_PACK, MATMUL_PAD, MATMUL_MULTIPLY, MATMUL_PADDED_HALF, MATMUL_KERNELS };
+static struct mfcs_pipeline *g_matmul[2][MATMUL_KERNELS];       /* of floats, of halves */
 
 static unsigned
 is_matmul(const struct mfcs_pipeline *p)
@@ -5823,6 +5828,23 @@ is_matmul(const struct mfcs_pipeline *p)
    if (!strcmp(p->name, "MatrixMultiplyNN") || !strcmp(p->name, "MatrixMultiplyNN_unaligned"))
       return 1;
    return !strcmp(p->name, "f16MatrixMultiplyNN_aligned") || !strcmp(p->name, "f16MatrixMultiplyNN_unaligned") ? 2 : 0;
+}
+
+static struct mfcs_pipeline *
+matmul_kernel(bool half, enum matmul_kernel which, char *err, size_t err_size)
+{
+#define MATMUL_AIR(air, name) { air, sizeof(air), name }
+   static const struct { const void *air; size_t size; const char *name; } kernels[2][MATMUL_KERNELS] = {
+      { MATMUL_AIR(kMfcsMatmulPackAir, MFCS_MATMUL_PACK_KERNEL), MATMUL_AIR(kMfcsMatmulPadAir, MFCS_MATMUL_PAD_KERNEL),
+        MATMUL_AIR(kMfcsMatmulAir, MFCS_MATMUL_KERNEL) },
+      { MATMUL_AIR(kMfcsMatmulPackHalfAir, MFCS_MATMUL_PACK_HALF_KERNEL), MATMUL_AIR(kMfcsMatmulPadHalfAir, MFCS_MATMUL_PAD_HALF_KERNEL),
+        MATMUL_AIR(kMfcsMatmulHalfAir, MFCS_MATMUL_HALF_KERNEL), MATMUL_AIR(kMfcsMatmulPaddedHalfAir, MFCS_MATMUL_PADDED_HALF_KERNEL) },
+   };
+#undef MATMUL_AIR
+   struct mfcs_pipeline **p = &g_matmul[half][which];
+   if (!*p)
+      *p = mfcs_pipeline_create(kernels[half][which].air, kernels[half][which].size, kernels[half][which].name, NULL, err, err_size);
+   return *p;
 }
 
 /* as conv2d_dispatch */
@@ -5837,31 +5859,40 @@ matmul_dispatch(const struct mfcs_bindings *bind, bool half, char *err, size_t e
    logf_("mfcs: matrix product %u x %u x %u of %s, strides %u %u %u %u, alpha %g beta %g", q.rows, q.sum, q.columns,
          half ? "halves" : "floats", q.stride_a, q.stride_b, q.stride_c, q.stride_d, q.alpha, q.beta);
    /* floats may start anywhere; rows of halves are read and written four at once */
-   uint32_t uneven = (q.stride_a | q.stride_b | q.stride_c | q.stride_d) % 4;
-   if (half) {
-      uneven = (q.stride_a | q.stride_b | q.stride_d) % 8 | (bind->buffers[0].offset | bind->buffers[1].offset | bind->buffers[3].offset) % 8;
-      if (q.beta != 0)
-         uneven |= q.stride_c % 8 | bind->buffers[2].offset % 8;
-   }
-   const uint32_t blocks = DIV_ROUND_UP(q.columns, 16);
-   const uint64_t packed = (uint64_t)blocks * 64 * q.sum;
-   if (uneven || q.rows < 8 || q.rows > 65535 * 16 || q.sum > 65535 || !packed || packed > 256u << 20)
+   const uint32_t unit = half ? 2 : 4, four = half ? 8 : 4;
+   uint32_t uneven = (q.stride_a | q.stride_b) % unit | (q.stride_d | bind->buffers[3].offset) % four;
+   if (q.beta != 0)
+      uneven |= (q.stride_c | bind->buffers[2].offset) % four;
+   if (uneven || q.rows < 4 || q.rows > 65535 * MATMUL_ROWS || q.columns > 65535 * 64 || q.sum > 65535 || (uint64_t)q.rows * q.columns > 1u << 30 || !q.columns || !q.sum)
       return -1;
-   struct mfcs_bindings b = *bind;
+   const uint32_t blocks = DIV_ROUND_UP(q.rows, MATMUL_ROWS), fours = DIV_ROUND_UP(q.columns, 4);
+   const bool pad = q.columns % 4 || (q.stride_a | bind->buffers[0].offset) % four;
+   const uint64_t packed = ALIGN_POT((uint64_t)blocks * MATMUL_ROWS * 4 * q.sum, 256), padded = pad ? (uint64_t)fours * 16 * q.sum : 0;
+   if (packed + padded > 256u << 20)
+      return -1;
    int ok = -1;
    pthread_mutex_lock(&g_packed_lock);
-   struct mfcs_pipeline **pack = &g_matmul_pack[half], **product = &g_matmul[half];
-   if (!*pack)
-      *pack = half ? mfcs_pipeline_create(kMfcsMatmulPackHalfAir, sizeof(kMfcsMatmulPackHalfAir), MFCS_MATMUL_PACK_HALF_KERNEL, NULL, err, err_size)
-                   : mfcs_pipeline_create(kMfcsMatmulPackAir, sizeof(kMfcsMatmulPackAir), MFCS_MATMUL_PACK_KERNEL, NULL, err, err_size);
-   if (*pack && !*product)
-      *product = half ? mfcs_pipeline_create(kMfcsMatmulHalfAir, sizeof(kMfcsMatmulHalfAir), MFCS_MATMUL_HALF_KERNEL, NULL, err, err_size)
-                      : mfcs_pipeline_create(kMfcsMatmulAir, sizeof(kMfcsMatmulAir), MFCS_MATMUL_KERNEL, NULL, err, err_size);
-   if (*product && packed_reserve(packed, &b.buffers[MATMUL_PACKED])) {
+   struct mfcs_pipeline *pack = matmul_kernel(half, MATMUL_PACK, err, err_size);
+   struct mfcs_pipeline *fill = pad ? matmul_kernel(half, MATMUL_PAD, err, err_size) : NULL;
+   struct mfcs_pipeline *product = matmul_kernel(half, half && pad ? MATMUL_PADDED_HALF : MATMUL_MULTIPLY, err, err_size);
+   struct mfcs_bindings b = *bind;
+   if (pack && product && (fill || !pad) && packed_reserve(packed + padded, &b.buffers[MATMUL_PACKED])) {
       const uint32_t simd[3] = { 16, 1, 1 };
-      const uint32_t packs[3] = { DIV_ROUND_UP(q.sum, 4), blocks, 1 }, products[3] = { DIV_ROUND_UP(q.rows, 16), blocks, 1 };
-      ok = mfcs_dispatch(*pack, &b, packs, simd, NULL, err, err_size) &&
-           mfcs_dispatch(*product, &b, products, simd, NULL, err, err_size);
+      const uint32_t packs[3] = { DIV_ROUND_UP(q.sum * 2, 16), blocks, 1 }, fills[3] = { DIV_ROUND_UP(fours, 16), q.sum, 1 };
+      const uint32_t groups = DIV_ROUND_UP((fours > 16 ? ALIGN_POT(fours, 16) : fours) * blocks, 16);
+      const uint32_t products[3] = { MIN2(groups, 65535), DIV_ROUND_UP(groups, 65535), 1 };
+      ok = mfcs_dispatch(pack, &b, packs, simd, NULL, err, err_size);
+      if (ok && pad) {
+         struct mfcs_bindings f = b;
+         f.buffers[MATMUL_PACKED].offset += (uint32_t)packed;
+         f.buffers[MATMUL_PACKED].size -= (uint32_t)packed;
+         ok = mfcs_dispatch(fill, &f, fills, simd, NULL, err, err_size);
+         b.buffers[0] = f.buffers[MATMUL_PACKED];
+         q.stride_a = fours * 16;
+         b.buffers[MATMUL_PARAMS].bytes = (const void *)&q;
+         b.buffers[MATMUL_PARAMS].bytes_len = sizeof(q);
+      }
+      ok = ok && mfcs_dispatch(product, &b, products, simd, NULL, err, err_size);
       packed_done();
    }
    pthread_mutex_unlock(&g_packed_lock);
