@@ -20,6 +20,7 @@
 #include "air2nir.h"
 #include "mfcs_conv2d_air.h"
 #include "mfcs_conv2d_weights_air.h"
+#include "mfcs_depthwise_air.h"
 #include "mfv3d.h"
 #include "mfv3d_iokit.h"
 
@@ -382,6 +383,7 @@ struct mfcs_pipeline {
    uint8_t digest[32];
    struct mfcs_pipeline *share_next;
    struct conv2d *conv2d;          /* MetalPerformanceShaders' convolution: what runs in its place */
+   struct depthwise *depthwise;    /* and its depthwise convolution */
 };
 
 static bool
@@ -604,6 +606,11 @@ pipeline_create(const void *bitcode, size_t size, const char *name, const struct
 
 static struct conv2d *conv2d_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count);
 static void conv2d_free(struct conv2d *c);
+static struct depthwise *depthwise_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked,
+                                          unsigned linked_count);
+static void depthwise_free(struct depthwise *c);
+static int depthwise_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3],
+                              const uint32_t tpg[3], char *err, size_t err_size);
 static int conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3],
                            char *err, size_t err_size);
 
@@ -615,6 +622,8 @@ mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
    struct mfcs_pipeline *p = pipeline_create(bitcode, size, name, constants, linked, linked_count, false, err, err_size);
    if (p && linked_count && !strcmp(name, "ndArrayConvolution2D"))
       p->conv2d = conv2d_create(p, linked, linked_count);
+   else if (p && linked_count && (!strcmp(name, "depthwiseConv_3x3") || !strncmp(name, "depthwiseConv3d_cFirst", 22)))
+      p->depthwise = depthwise_create(p, linked, linked_count);
    return p;
 }
 
@@ -653,6 +662,7 @@ static void
 pipeline_free(struct mfcs_pipeline *p)
 {
    conv2d_free(p->conv2d);
+   depthwise_free(p->depthwise);
    pthread_mutex_lock(&g_lock);
    for (struct variant *v = p->variants, *n; v; v = n) {
       n = v->next;
@@ -4896,6 +4906,11 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       if (ran >= 0)
          return ran;
    }
+   if (p->depthwise && !grid) {
+      const int ran = depthwise_dispatch(p, bind, tgs, tpg, err, err_size);
+      if (ran >= 0)
+         return ran;
+   }
    struct variant_key key;
    memset(&key, 0, sizeof(key));
    if (!choose_local(p, tpg, key.local, &key.coarsened)) {
@@ -5548,6 +5563,122 @@ conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
    }
    pthread_mutex_unlock(&g_packed_lock);
    return ok;
+}
+
+/* ---- its depthwise convolution -------------------------------------------- *
+ *
+ * mfcs_depthwise.metal, in the same way. */
+struct depthwise_params {     /* the start of MPSNDDWConvParameters; x, y, z, channel */
+   int32_t source[4], destination[4], offsets[4];
+   uint32_t kernel[4], strides[4], dilations[4];
+};
+struct depthwise {
+   struct mfcs_pipeline *any, *made[4];
+   struct conv2d_values values[4];
+   uint32_t buffers;
+};
+
+static void
+depthwise_free(struct depthwise *c)
+{
+   if (!c)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(c->made); i++)
+      if (c->made[i])
+         pipeline_free(c->made[i]);
+   if (c->any)
+      pipeline_free(c->any);
+   free(c);
+}
+
+static struct depthwise *
+depthwise_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count)
+{
+   static const char *const needs[] = { "prefixPrimary_f", "prefixSecondary_f", "postfixPrimary_f" };
+   struct mfrp_linked_function fns[ARRAY_SIZE(needs)];
+   const uint32_t buffers = conv_arrays(p, linked, linked_count, needs, ARRAY_SIZE(needs), fns);
+   struct depthwise *c = buffers ? calloc(1, sizeof(*c)) : NULL;
+   if (!c)
+      return NULL;
+   char err[320];
+   c->buffers = buffers;
+   c->any = pipeline_create(kMfcsDepthwiseAir, sizeof(kMfcsDepthwiseAir), MFCS_DEPTHWISE_KERNEL, NULL, fns, ARRAY_SIZE(fns),
+                            false, err, sizeof(err));
+   if (!c->any) {
+      logf_("mfcs: %s stays Apple's: %s", p->name, err);
+      depthwise_free(c);
+      return NULL;
+   }
+   return c;
+}
+
+/* The arrays' dimension with the channels, which Apple's kernel has in its code: 0-3, the others are x, y, z
+ * in order. -1: the sizes leave it open. */
+static int
+depthwise_axis(const struct conv2d_array *a, const struct depthwise_params *q, unsigned result)
+{
+   int axis = -1;
+   for (unsigned i = 0; i < 4; i++) {
+      bool fits = a[1].sizes[i] == (uint32_t)q->destination[3];
+      for (unsigned d = 0, k = 0; d < 4; d++) {
+         const unsigned from = d == i ? 3 : k++;
+         fits &= a[0].sizes[d] == (uint32_t)q->source[from] && a[result].sizes[d] == (uint32_t)q->destination[from] &&
+                 (d == i || a[1].sizes[d] == q->kernel[from]);
+      }
+      if (fits && axis >= 0)
+         return -1;
+      if (fits)
+         axis = i;
+   }
+   return axis;
+}
+
+/* as conv2d_dispatch */
+static int
+depthwise_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3], const uint32_t tpg[3],
+                   char *err, size_t err_size)
+{
+   struct depthwise *c = p->depthwise;
+   const struct mfcs_buffer *ab = &bind->buffers[CONV2D_ARRAYS], *pb = &bind->buffers[CONV2D_PARAMS];
+   struct depthwise_params q;
+   struct conv2d_array a[8];
+   if (!ab->bytes || !pb->bytes || ab->bytes_len < c->buffers * sizeof(a[0]) || pb->bytes_len < sizeof(q))
+      return -1;
+   memcpy(&q, pb->bytes, sizeof(q));
+   memcpy(a, ab->bytes, c->buffers * sizeof(a[0]));
+   const int axis = depthwise_axis(a, &q, c->buffers - 1);
+   logf_("mfcs: depthwise %dx%dx%dx%d to %dx%dx%dx%d, offsets %d %d %d, %ux%ux%u taps, step %ux%ux%u, apart %ux%ux%u, axis %d, "
+         "groups %ux%ux%u of %ux%ux%u", q.source[0], q.source[1], q.source[2], q.source[3], q.destination[0], q.destination[1],
+         q.destination[2], q.destination[3], q.offsets[0], q.offsets[1], q.offsets[2], q.kernel[0], q.kernel[1], q.kernel[2],
+         q.strides[0], q.strides[1], q.strides[2], q.dilations[0], q.dilations[1], q.dilations[2], axis, tgs[0], tgs[1], tgs[2],
+         tpg[0], tpg[1], tpg[2]);
+   const uint32_t rows = 4, kernel = 5, span = 11;    /* mfcs_depthwise.metal ROWS, KERNEL, SPAN */
+   if (axis < 0 || q.source[2] != q.destination[2] || q.source[3] != q.destination[3] || q.kernel[2] != 1 || q.strides[2] != 1 ||
+       q.offsets[2] || !q.kernel[0] || !q.kernel[1] || q.kernel[0] > kernel || q.kernel[1] > kernel || !q.strides[0] ||
+       !q.strides[1] || !q.dilations[0] || !q.dilations[1] || q.dilations[1] > span || q.strides[1] > span ||
+       (q.kernel[1] - 1) * q.dilations[1] + (rows - 1) * q.strides[1] >= span)
+      return -1;
+   /* the 16 threads of a SIMD-group are neighbours in memory */
+   const bool channels = axis == 0;
+   const uint32_t simd[3] = { 16, 1, 1 };
+   const uint32_t groups[3] = { DIV_ROUND_UP((uint32_t)q.destination[channels ? 3 : 0], 16),
+                                DIV_ROUND_UP((uint32_t)q.destination[1], rows),
+                                (uint32_t)(q.destination[channels ? 0 : 3] * q.destination[2]) };
+   if (groups[0] > 65535 || groups[1] > 65535 || groups[2] > 65535)
+      return -1;
+   struct conv2d_values v = { .variant = { c->buffers, axis, channels, q.kernel[0], q.kernel[1], q.strides[0], q.strides[1],
+                                           q.dilations[0], q.dilations[1] } };
+   pthread_mutex_lock(&g_packed_lock);
+   unsigned i = 0;
+   while (i < ARRAY_SIZE(c->made) && c->made[i] && memcmp(c->values[i].variant, v.variant, sizeof(v.variant)))
+      i++;
+   if (i < ARRAY_SIZE(c->made) && !c->made[i]) {
+      c->made[i] = conv2d_variant(c->any, &v);
+      c->values[i] = v;
+   }
+   struct mfcs_pipeline *const made = i < ARRAY_SIZE(c->made) ? c->made[i] : NULL;
+   pthread_mutex_unlock(&g_packed_lock);
+   return made ? mfcs_dispatch(made, bind, groups, simd, NULL, err, err_size) : -1;
 }
 
 /* ======================================================================== *
