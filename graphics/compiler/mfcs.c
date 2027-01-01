@@ -4715,6 +4715,7 @@ get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, s
       logf_("mfcs: %s", err);
       return NULL;
    }
+   v->cp.uneven = v->uneven;
    logf_("mfcs: %s variant #%u: local %ux%ux%u%s%s (ib %ux%u, shared %u B, tmu %u) -> %u QPU instructions%s",
          p->name, p->nvariants, key->local[0], key->local[1], key->local[2],
          key->bounded ? " bounded" : "", key->coarsened ? " coarsened" : "",
