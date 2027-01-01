@@ -334,13 +334,13 @@ unroll_loop(nir_loop *loop)
                 }
                 for (unsigned i = 0; i < u.exits; i++)
                         none[i] = same[i] >= 0 ? NULL : nir_undef(&b, u.last[i]->num_components, u.last[i]->bit_size);
-                nir_def *limit = unroll_limit(&u);
+                nir_def *limit = unroll_limit(&u), *always = nir_imm_true(&b);
                 nir_push_if(&b, nir_inot(&b, unroll_ends(&u, start[u.counter], UNROLL_TURNS, limit)));
                 unrolled_loop(&u, UNROLL_TURNS, limit, value, last);
                 nir_def *rest = nir_inot(&b, unroll_ends(&u, value[u.counter], 1, NULL));
                 nir_pop_if(&b, NULL);
                 /* the first turn runs whatever the counter starts with */
-                rest = nir_if_phi(&b, rest, nir_imm_true(&b));
+                rest = nir_if_phi(&b, rest, always);
                 for (unsigned i = 0; i < u.phis; i++)
                         value[i] = nir_if_phi(&b, value[i], start[i]);
                 for (unsigned i = 0; i < u.exits; i++) {
