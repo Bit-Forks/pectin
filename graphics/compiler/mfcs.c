@@ -21,6 +21,8 @@
 #include "mfcs_conv2d_air.h"
 #include "mfcs_conv2d_weights_air.h"
 #include "mfcs_depthwise_air.h"
+#include "mfcs_filter_across_air.h"
+#include "mfcs_filter_down_air.h"
 #include "mfcs_matmul_air.h"
 #include "mfcs_matmul_half_air.h"
 #include "mfcs_matmul_pack_air.h"
@@ -726,6 +728,21 @@ cs_share_trim(unsigned keep)
    }
 }
 
+/* MetalPerformanceShaders' separable filters with many weights need more registers than V3D has. mfcs_filter.metal
+ * takes the same arguments for the same grid, so it can simply be the pipeline: NULL for any other kernel. */
+static struct mfcs_pipeline *
+filter_create(const struct mfcs_pipeline *p, char *err, size_t err_size)
+{
+   const bool across = !strcmp(p->name, "kNx1RGBA6X1Yf"), down = !strcmp(p->name, "k1xNRGBA1X6Yf");
+   if ((!across && !down) || p->info.buffer_mask != 3 || p->buf_write_mask || p->tex_read_mask != 1 ||
+       p->tex_write_mask != 2 || p->smp_mask != 1 || p->info.buffer_size[0] != 20)
+      return NULL;
+   return across ? pipeline_create(kMfcsFilterAcrossAir, sizeof(kMfcsFilterAcrossAir), MFCS_FILTER_ACROSS_KERNEL, NULL, NULL, 0,
+                                   false, err, err_size)
+                 : pipeline_create(kMfcsFilterDownAir, sizeof(kMfcsFilterDownAir), MFCS_FILTER_DOWN_KERNEL, NULL, NULL, 0,
+                                   false, err, err_size);
+}
+
 struct mfcs_pipeline *
 mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, int opencl, char *err, size_t err_size)
 {
@@ -747,6 +764,12 @@ mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, 
    if (!made)
       return NULL;
    made->matmul = opencl ? 0 : is_matmul(made);
+   struct mfcs_pipeline *filter = opencl ? NULL : filter_create(made, err, err_size);
+   if (filter) {
+      pipeline_free(made);
+      made = filter;
+   }
+   err[0] = 0;   /* without the filter, Apple's kernel runs */
    /* another thread may have made the same one meanwhile */
    pthread_mutex_lock(&g_cs_share_lock);
    p = cs_share_take_locked(digest);

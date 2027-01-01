@@ -2,8 +2,10 @@
 // that Pectin's own kernels do (graphics/compiler/mfcs_conv2d.metal, mfcs_depthwise.metal and mfcs_matmul.metal) and
 // in some that stay with Apple's. Every result is compared with a plain loop on the CPU. The error allowed is a part
 // of the largest value in the result: 2e-3 with 16-bit floats, 1e-5 with 32-bit. This program passes on an Apple GPU.
-// clang -O2 -fobjc-arc -framework Metal -framework MetalPerformanceShadersGraph -framework Foundation network_layers.m
+// The same for MPSImageConvolution with separable weights wider than nine pixels (mfcs_filter.metal).
+// clang -O2 -fobjc-arc -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework Foundation network_layers.m
 #import <Foundation/Foundation.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <math.h>
 #include <stdio.h>
@@ -208,6 +210,72 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
     return ok;
 }
 
+// A blur of a picture of 101 x 67 pixels: format 0 has 8 bits per channel, 1 16-bit and 2 32-bit floats. moved: with an
+// offset, a clip rectangle and a bias.
+static bool blur(id<MTLCommandQueue> queue, int format, bool clamp, int size, bool moved) {
+    enum { W = 101, H = 67, N = W * H * 4 };
+    static const MTLPixelFormat kFormats[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Float};
+    const size_t row = W * (size_t[]){4, 8, 16}[format];
+    float across[19], weights[19 * 19];
+    for (int i = 0; i < size; i++)
+        across[i] = expf(-(i - size / 2) * (i - size / 2) / 18.f) / 7.7f;
+    for (int i = 0; i < size * size; i++)
+        weights[i] = across[i % size] * across[i / size];
+    MPSImageConvolution *filter = [[MPSImageConvolution alloc] initWithDevice:queue.device kernelWidth:size
+                                                                 kernelHeight:size weights:weights];
+    filter.edgeMode = clamp ? MPSImageEdgeModeClamp : MPSImageEdgeModeZero;
+    MTLRegion clip = MTLRegionMake2D(0, 0, W, H);
+    if (moved) {
+        filter.offset = (MPSOffset){3, -2, 0};
+        filter.clipRect = clip = MTLRegionMake2D(5, 7, 50, 41);
+        filter.bias = 0.1f;
+    }
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormats[format] width:W height:H mipmapped:NO];
+    t.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> from = [queue.device newTextureWithDescriptor:t], to = [queue.device newTextureWithDescriptor:t];
+    float *in = values(N);
+    void *data = calloc(H, row);
+    [to replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:data bytesPerRow:row];
+    for (int i = 0; i < N; i++) {
+        in[i] = fabsf(in[i]) - floorf(fabsf(in[i]));
+        if (format == 0)
+            in[i] = (((uint8_t *)data)[i] = in[i] * 255) / 255.f;
+        else if (format == 1)
+            in[i] = ((__fp16 *)data)[i] = in[i];
+        else
+            ((float *)data)[i] = in[i];
+    }
+    [from replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:data bytesPerRow:row];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    [filter encodeToCommandBuffer:commands sourceTexture:from destinationTexture:to];
+    [commands commit];
+    [commands waitUntilCompleted];
+    [to getBytes:data bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    double error = commands.error ? INFINITY : 0;
+    for (int i = 0; i < N; i++) {
+        const int x = i / 4 % W - (int)clip.origin.x, y = i / 4 / W - (int)clip.origin.y;
+        double want = 0;
+        if (x >= 0 && y >= 0 && x < (int)clip.size.width && y < (int)clip.size.height) {
+            for (int k = 0; k < size * size; k++) {
+                int sx = x + (int)filter.offset.x + k % size - size / 2, sy = y + (int)filter.offset.y + k / size - size / 2;
+                if (clamp)
+                    sx = sx < 0 ? 0 : sx >= W ? W - 1 : sx, sy = sy < 0 ? 0 : sy >= H ? H - 1 : sy;
+                if (sx >= 0 && sy >= 0 && sx < W && sy < H)
+                    want += weights[k] * in[(sy * W + sx) * 4 + i % 4];
+            }
+            want += filter.bias;
+            want = format == 0 && want > 1 ? 1 : want;
+        }
+        const double got = format == 0 ? ((uint8_t *)data)[i] / 255. : format == 1 ? ((__fp16 *)data)[i] : ((float *)data)[i];
+        error = fmax(error, fabs(got - want));
+    }
+    free(in), free(data);
+    const bool ok = error <= (const double[]){1.1 / 255, 2e-3, 1e-5}[format];
+    printf("%s blur of %d x %d pixels, %s, %s%s: error %.1e\n", ok ? "ok  " : "FAIL", size, size,
+           (const char *[]){"8 bits", "half", "float"}[format], clamp ? "clamp" : "zero", moved ? ", moved" : "", error);
+    return ok;
+}
+
 int main(void) {
     id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
     const int layers = sizeof(kLayers) / sizeof(kLayers[0]);
@@ -216,6 +284,10 @@ int main(void) {
         @autoreleasepool {
             failed += !run(queue, &kLayers[i]);
         }
-    printf("%s: %d of %d layers wrong\n", failed ? "FAIL" : "PASS", failed, layers);
+    for (int i = 0; i < 36; i++)
+        @autoreleasepool {
+            failed += !blur(queue, i / 12, i / 6 % 2, 11 + i / 2 % 3 * 4, i % 2);
+        }
+    printf("%s: %d of %d cases wrong\n", failed ? "FAIL" : "PASS", failed, layers + 36);
     return failed != 0;
 }
