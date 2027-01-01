@@ -927,6 +927,9 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
             a->res = loc;
             a->offset = nir_imm_int(b, 0);
             c->info->buffer_mask |= 1u << loc;
+            static const char alone[] = "air-buffer-no-alias";
+            if (LLVMGetStringAttributeAtIndex(fn, argi + 1, alone, sizeof(alone) - 1))
+               c->info->buffer_alone_mask |= 1u << loc;
             if (loc < 31)
                c->info->buffer_size[loc] = sz >= 0 ? (uint32_t)md_int(ops[sz + 1], 0) : 0;
          }
@@ -1394,6 +1397,14 @@ store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
                      .align_mul = align ? align : 4, .align_offset = 0);
       b->shader->info.writes_memory = true;
    }
+}
+
+/* Another kernel or the CPU may change what a volatile or an atomic load reads, so it has to happen where it is. */
+static void
+mark_shared_load(struct ctx *c, const struct aval *p)
+{
+   if (p->kind == AV_PTR_SSBO)
+      c->info->buffer_alone_mask &= ~(p->cand ? (uint32_t)p->cand : 1u << p->res);
 }
 
 /* Load n x bits through a device / constant / threadgroup / thread-private pointer. */
@@ -3770,6 +3781,7 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
          fail(c, "atomic load of unsupported type: %s", name);
          return true;
       }
+      mark_shared_load(c, ptr);
       set_def(c, inst, atomic_load(b, ptr));
       return true;
    }
@@ -5218,6 +5230,8 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          fail(c, "load from an unsupported pointer or of an unsupported type");
          break;
       }
+      if (LLVMGetVolatile(inst))
+         mark_shared_load(c, p);
       if (bits == 64) {
          nir_def *q[16];
          for (unsigned i = 0; i < n && i < 16; i++) {

@@ -99,6 +99,8 @@ struct mf_air_info {
    uint8_t vertex_input_components[16];
    uint32_t buffer_mask;           /* constant buffers, by [[buffer(n)]] */
    uint32_t buffer_size[31];
+   uint32_t buffer_alone_mask;     /* device buffers that no other argument overlaps ("air-buffer-no-alias") and
+                                    * that have no volatile or atomic loads */
    uint32_t texture_mask;
    uint32_t sampler_mask;
    uint32_t render_target_mask;

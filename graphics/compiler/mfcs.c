@@ -349,6 +349,7 @@ struct variant_key {
    uint32_t whole[3];             /* of a whole group; local is smaller for a partial one (cs_boxes) */
    uint8_t bounded;               /* dispatchThreads: guard against the thread count */
    uint8_t coarsened;             /* virtual threadgroup > 256 coarsened onto 256x1x1 HW WG */
+   uint8_t in_place;              /* a buffer it only reads overlaps one it writes (reads_in_place) */
    uint16_t ib_w, ib_h;           /* explicit compute imageblock dimensions (0 = none) */
    uint16_t tg_len[MFCS_MAX_TG_BUFFERS]; /* [[threadgroup(n)]] buffer bytes (16-aligned, 0 = unused) */
    uint8_t tex_fmt[MFCS_MAX_TEXTURES];   /* index into k_formats + 1, 0 = unused */
@@ -392,6 +393,45 @@ struct mfcs_pipeline {
    struct depthwise *depthwise;    /* and its depthwise convolution */
    unsigned matmul;                /* its matrix product: 1 of floats, 2 of halves (matmul_dispatch) */
 };
+
+/* Loads from a device buffer that the kernel never writes can move past its stores, so that reads of neighbours
+ * join, and where all threads read one address the uniform stream can deliver the value as it does for constant
+ * buffers. Both rely on the compiler's promise that no other argument overlaps the buffer. */
+static uint32_t
+read_only_buffers(const struct mfcs_pipeline *p)
+{
+   return p->info.writes_addresses ? 0 : p->info.buffer_alone_mask & ~p->buf_write_mask;
+}
+
+/* Metal doesn't allow an app to break that promise, but some bind one buffer twice to work in place. */
+static bool
+reads_in_place(const struct mfcs_pipeline *p, const struct mfcs_buffer *buffers)
+{
+   u_foreach_bit(r, read_only_buffers(p) & p->buf_used_mask) {
+      u_foreach_bit(w, p->buf_write_mask & p->info.buffer_mask) {
+         const struct mfcs_buffer *in = &buffers[r], *out = &buffers[w];
+         if (!in->handle || in->bytes || in->handle != out->handle)
+            continue;
+         /* size 0: up to the end */
+         if ((!in->size || (uint64_t)in->offset + in->size > out->offset) &&
+             (!out->size || (uint64_t)out->offset + out->size > in->offset))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+mark_read_only_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   (void)b;
+   const uint32_t read_only = *(const uint32_t *)data;
+   if (in->intrinsic != nir_intrinsic_load_ssbo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) > 30 ||
+       !(read_only & (1u << nir_src_as_uint(in->src[0]))))
+      return false;
+   nir_intrinsic_set_access(in, nir_intrinsic_access(in) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   return true;
+}
 
 static bool
 is_ib_flush(const nir_instr *instr)
@@ -4559,6 +4599,9 @@ get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, s
    p->nvariants++;
 
    nir_shader *s = nir_shader_clone(NULL, p->tmpl);
+   uint32_t read_only = key->in_place ? 0 : read_only_buffers(p);
+   if (read_only)
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, mark_read_only_load, nir_metadata_all, &read_only);
    NIR_PASS(_, s, nir_lower_returns);
    uint32_t tex32 = 0, exact_mem = 0;
    for (unsigned t = 0; t < MFCS_MAX_TEXTURES && t < 32; t++)
@@ -4985,6 +5028,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    }
    memcpy(key.whole, key.local, sizeof(key.whole));
    key.bounded = grid != NULL;
+   key.in_place = reads_in_place(p, bind->buffers);
    if (p->info.tile_rt_mask && (!bind->imageblock_width || !bind->imageblock_height)) {
       snprintf(err, err_size, "%s: a tile function needs the tile size (imageblock_width/height)", p->name);
       return 0;
