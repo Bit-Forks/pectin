@@ -18,6 +18,7 @@
  * otherwise reach the translator, which has no texture values in memory.
  */
 #include "llvm-c/Core.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
@@ -25,6 +26,7 @@
 #include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/CallGraph.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/Analysis/DemandedBits.h"
 #include "llvm/Analysis/GlobalsModRef.h"
@@ -165,6 +167,113 @@ struct CountTurnsPass : PassInfoMixin<CountTurnsPass> {
    }
 };
 
+/* LLVM turns "for (i = 0; i < n; i++) t += i * s" into a product of 33 bits, and there are no such registers. Integers of
+ * 33 to 63 bits become 64 bits wide here. Their upper bits are kept zero, so that comparisons, shifts to the right and
+ * divisions see the same number as before. */
+struct WidenIntegersPass : PassInfoMixin<WidenIntegersPass> {
+   static bool odd(const Type *t)
+   {
+      const unsigned bits = t->getScalarSizeInBits();
+      return t->isIntOrIntVectorTy() && bits > 32 && bits < 64;
+   }
+   static Type *wide(Type *t) { return odd(t) ? t->getWithNewBitWidth(64) : t; }
+
+   static bool can(const Instruction &i)
+   {
+      if (isa<PHINode>(i) || isa<SelectInst>(i) || isa<ICmpInst>(i) || isa<FreezeInst>(i) || isa<ZExtInst>(i) ||
+          isa<SExtInst>(i) || isa<TruncInst>(i))
+         return true;
+      return isa<BinaryOperator>(i) && i.getType()->isIntOrIntVectorTy();
+   }
+
+   PreservedAnalyses run(Function &f, FunctionAnalysisManager &)
+   {
+      SmallVector<Instruction *, 16> work;
+      for (BasicBlock *block : ReversePostOrderTraversal<Function *>(&f)) for (Instruction &i : *block) {
+         const bool here = odd(i.getType()) || any_of(i.operands(), [](const Use &u) { return odd(u->getType()); });
+         if (!here)
+            continue;
+         const bool unknown = any_of(i.operands(), [](const Use &u) {
+            return odd(u->getType()) && (isa<Argument>(u) || isa<ConstantExpr>(u));
+         });
+         if (unknown || !can(i))
+            return PreservedAnalyses::all();
+         work.push_back(&i);
+      }
+      if (work.empty())
+         return PreservedAnalyses::all();
+
+      DenseMap<Value *, Value *> now;
+      /* first a place for every value, because a phi can name one that comes later */
+      for (Instruction *i : work)
+         if (odd(i->getType()))
+            now[i] = new FreezeInst(PoisonValue::get(wide(i->getType())), "", i->getIterator());
+      const DataLayout &layout = f.getDataLayout();
+      const auto get = [&](Value *v) -> Value * {
+         if (!odd(v->getType()))
+            return v;
+         if (Constant *k = dyn_cast<Constant>(v))
+            return ConstantFoldCastOperand(Instruction::ZExt, k, wide(k->getType()), layout);
+         return now.lookup(v);
+      };
+      for (Instruction *i : work) {
+         IRBuilder<> b(i);
+         const unsigned bits = i->getType()->getScalarSizeInBits();
+         Type *const to = wide(i->getType());
+         const auto keep = [&](Value *v) { return b.CreateAnd(v, ConstantInt::get(v->getType(), maskTrailingOnes<uint64_t>(bits))); };
+         /* the number that an operand stands for with a sign */
+         const auto with_sign = [&](Value *v) {
+            const unsigned up = 64 - v->getType()->getScalarSizeInBits();
+            return b.CreateAShr(b.CreateShl(get(v), up), up);
+         };
+         Value *v;
+         if (PHINode *phi = dyn_cast<PHINode>(i)) {
+            PHINode *p = b.CreatePHI(to, phi->getNumIncomingValues());
+            for (unsigned n = 0; n < phi->getNumIncomingValues(); n++)
+               p->addIncoming(get(phi->getIncomingValue(n)), phi->getIncomingBlock(n));
+            v = p;
+         } else if (SelectInst *s = dyn_cast<SelectInst>(i)) {
+            v = b.CreateSelect(s->getCondition(), get(s->getTrueValue()), get(s->getFalseValue()));
+         } else if (ICmpInst *c = dyn_cast<ICmpInst>(i)) {
+            Value *x = c->getOperand(0), *y = c->getOperand(1);
+            v = b.CreateICmp(c->getPredicate(), c->isSigned() ? with_sign(x) : get(x), c->isSigned() ? with_sign(y) : get(y));
+         } else if (isa<FreezeInst>(i)) {
+            v = keep(b.CreateFreeze(get(i->getOperand(0))));
+         } else if (isa<ZExtInst>(i)) {
+            v = b.CreateZExtOrTrunc(get(i->getOperand(0)), to);
+         } else if (isa<SExtInst>(i)) {
+            Value *x = i->getOperand(0);
+            v = b.CreateSExtOrTrunc(odd(x->getType()) ? with_sign(x) : x, to);
+            if (odd(i->getType()))
+               v = keep(v);
+         } else if (isa<TruncInst>(i)) {
+            v = b.CreateTrunc(get(i->getOperand(0)), to);
+            if (odd(i->getType()))
+               v = keep(v);
+         } else {
+            const auto op = cast<BinaryOperator>(i)->getOpcode();
+            const bool divides = op == Instruction::SDiv || op == Instruction::SRem;
+            Value *x = i->getOperand(0), *y = i->getOperand(1);
+            v = b.CreateBinOp(op, divides || op == Instruction::AShr ? with_sign(x) : get(x), divides ? with_sign(y) : get(y));
+            if (op != Instruction::And && op != Instruction::Or && op != Instruction::Xor && op != Instruction::LShr)
+               v = keep(v);
+         }
+         if (odd(i->getType())) {
+            now[i]->replaceAllUsesWith(v);
+            cast<Instruction>(now[i])->eraseFromParent();
+            now[i] = v;
+         } else {
+            i->replaceAllUsesWith(v);
+         }
+      }
+      for (Instruction *i : work) {
+         i->replaceAllUsesWith(PoisonValue::get(i->getType()));
+         i->eraseFromParent();
+      }
+      return PreservedAnalyses::none();
+   }
+};
+
 extern "C" int
 mf_air_run_cleanup_passes(LLVMModuleRef mod)
 {
@@ -239,6 +348,7 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
    fpm.addPass(LowerSwitchPass());
    fpm.addPass(SimplifyCFGPass());
    fpm.addPass(LowerSwitchPass());
+   fpm.addPass(WidenIntegersPass());
 
    ModulePassManager mpm;
    mpm.addPass(GlobalOptPass());
