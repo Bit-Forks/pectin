@@ -1304,7 +1304,11 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
  * What SROA leaves behind (arrays indexed with a run-time index, mostly) lives
  * in a function_temp uint[] variable: byte offsets address its 32-bit words,
  * narrower values are bit fields of a word. Indirect indices are lowered to
- * selects after translation (nir_lower_indirect_derefs_to_if_else_trees), then to SSA. */
+ * selects after translation (nir_lower_indirect_derefs_to_if_else_trees), then to SSA.
+ * In compute functions only up to PRIV_MOST_SELECTED words: a longer array, such as the
+ * stack of a ray tracer, would take most of a thread's 32 or 64 registers and a tree of
+ * selects per access. It goes to memory (nir_lower_vars_to_scratch in the V3D compiler). */
+#define PRIV_MOST_SELECTED 8
 
 static nir_deref_instr *
 priv_word(struct ctx *c, nir_variable *var, nir_def *byte_off)
@@ -6197,6 +6201,30 @@ unroll_private_array_loops(nir_shader *s)
    s->options = own;
 }
 
+/* The arrays that go to scratch memory: the trees of selects took any index, but there it would lead to the values of
+ * other threads or to an address without memory. */
+static void
+limit_private_indices(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *d = nir_instr_as_deref(instr);
+         if (d->deref_type != nir_deref_type_array || !nir_deref_mode_is(d, nir_var_function_temp))
+            continue;
+         const unsigned words = glsl_get_length(nir_deref_instr_parent(d)->type);
+         if (nir_src_is_const(d->arr.index) && nir_src_as_uint(d->arr.index) < words)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_src_rewrite(&d->arr.index, nir_umin_imm(&b, d->arr.index.ssa, words - 1));
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 struct nir_shader *
 mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, const char *name,
                      const struct mf_air_constants *constants, const struct mf_air_linked_function *linked,
@@ -6361,8 +6389,11 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       if (stage == MESA_SHADER_COMPUTE)
          unroll_private_array_loops(c.b.shader);
       NIR_PASS(_, c.b.shader, nir_opt_constant_folding);
-      NIR_PASS(_, c.b.shader, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
+      NIR_PASS(_, c.b.shader, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp,
+               stage == MESA_SHADER_COMPUTE ? PRIV_MOST_SELECTED : UINT32_MAX);
       NIR_PASS(_, c.b.shader, nir_lower_vars_to_ssa);
+      if (stage == MESA_SHADER_COMPUTE)
+         limit_private_indices(c.b.shader);
    }
    if (!c.failed && c.has_subgroups) {
       /* Lower subgroup reductions and scans (nir_reduce / inclusive_scan /
