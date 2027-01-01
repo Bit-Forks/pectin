@@ -176,6 +176,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOSurface_getBulkAttachments", "__ZNK9IOSurface18getBulkAttachmentsEP34IOSurfaceColorAndSpatialKeysStructPm"),
     # IOMemoryDescriptor / IOBufferMemoryDescriptor / IOMemoryMap
     ("kpi_IOMemoryDescriptor_withPhysicalAddress", "__ZN18IOMemoryDescriptor19withPhysicalAddressEyyj"),
+    ("kpi_IOMemoryDescriptor_withAddressRange", "__ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task"),
     ("kpi_IOMemoryDescriptor_map", "__ZN18IOMemoryDescriptor3mapEj"),
     ("kpi_IOUserClient_copyClientEntitlement", "__ZN12IOUserClient21copyClientEntitlementEP4taskPKc"),
     ("kpi_IOMemoryMap_getVirtualAddress", "__ZN11IOMemoryMap17getVirtualAddressEv"),

@@ -27,6 +27,7 @@ enum PectinV3DMethod {
     PECTIN_DIRECT_SCANOUT = 21,
     PECTIN_SUBMIT_CSD2 = 22,
     PECTIN_WINDOW_SURFACE = 23,
+    PECTIN_IMPORT_MEMORY = 24,
 };
 
 // WINDOW_SURFACE takes the number of an OpenGL window's surface, a buffer index, the IOSurface to use for that

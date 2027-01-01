@@ -38,6 +38,7 @@ inline constexpr IOReturn kIOReturnNotOpen         = static_cast<IOReturn>(0xe00
 inline constexpr IOReturn kIOReturnBusy            = static_cast<IOReturn>(0xe00002d5U);
 inline constexpr IOReturn kIOReturnAborted         = static_cast<IOReturn>(0xe00002ebU);
 inline constexpr IOReturn kIOReturnNotFound        = static_cast<IOReturn>(0xe00002f0U);
+inline constexpr IOReturn kIOReturnNotPermitted   = static_cast<IOReturn>(0xe00002e2U);
 
 /* IOMemoryDescriptor / IOBufferMemoryDescriptor flags (Darwin IOMemoryDescriptor.h):
  *   kIODirectionIn  = 0x1 (device -> host RAM, i.e. READ)
@@ -537,6 +538,8 @@ pectin::IOReturn kpi_AppleVirtualPlatformPCIEInterruptResolver_setDeviceInterrup
 /* IOMemoryDescriptor / IOBufferMemoryDescriptor / IOMemoryMap */
 pectin::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withPhysicalAddress(
     pectin::addr64_t address, pectin::IOByteCount withLength, pectin::IODirection withDirection);
+pectin::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withAddressRange(
+    uint64_t address, uint64_t length, pectin::IOOptionBits options, pectin::task_t task);
 pectin::IOMemoryMap *kpi_IOMemoryDescriptor_map(pectin::IOMemoryDescriptor *self, pectin::IOOptionBits options);
 uintptr_t kpi_IOMemoryMap_getVirtualAddress(pectin::IOMemoryMap *self);
 pectin::OSObject *kpi_IOUserClient_copyClientEntitlement(pectin::task_t task, const char *name);

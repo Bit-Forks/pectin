@@ -153,6 +153,7 @@ enum BoKind : uint8_t {
     kBoKindAlloc = 0,
     kBoKindIOSurface = 1,
     kBoKindPhys = 2,
+    kBoKindClient = 3,         /* memory of a program, wired while the GPU can use it */
 };
 
 using BufferPages = PageArena<kV3dPtEntries, kMaxFreeSpans>;
@@ -862,6 +863,12 @@ BoEntry *import_iosurface_locked(uint32_t surface_id, task_t task) noexcept {
     return map_iosurface_locked(surf);
 }
 
+void release_client_memory(IOMemoryDescriptor *md, IOMemoryMap *map) noexcept {
+    if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+    kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(md));
+}
+
 BoEntry *map_phys_bo_locked(uint64_t phys_addr, size_t size_bytes) noexcept {
     if (!size_bytes || size_bytes > kV3dPtEntries * PageTable::unit) return nullptr;
     const auto bytes = (size_bytes + PageTable::unit - 1) & ~(PageTable::unit - 1);
@@ -896,6 +903,8 @@ bool destroy_bo_locked(uint32_t handle) noexcept {
             kpi_IOGeneralMemoryDescriptor_complete(bo->ext_md, kIODirectionInOut);
         }
         if (bo->iosurf) kpi_OSObject_release(reinterpret_cast<const OSObject *>(bo->iosurf));
+    } else if (bo->kind == kBoKindClient) {
+        release_client_memory(bo->ext_md, bo->iomap);
     }
     if (bo->scanout_source) kpi_OSObject_release(reinterpret_cast<const OSObject *>(bo->scanout_source));
     const uint32_t slot = static_cast<uint32_t>(bo - g.bos);
@@ -1393,6 +1402,40 @@ bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreat
     }
     kpi_IOLockUnlock(g.lock);
     return ok;
+}
+
+/* Wiring reads pages in and can wait for the disk, so no lock is held for it. Memory the program itself cannot
+ * write, such as a table in its binary, is refused: a job may write to any buffer it is given. */
+bool import_memory(uint64_t address, uint64_t length, task_t task, uintptr_t owner, BoCreateResult &out) noexcept {
+    if (!g.online || owner == kKernelOwner || !task || !address || address % PageTable::unit ||
+        !length || length > kMaxBoBytes) return false;
+    auto *md = kpi_IOMemoryDescriptor_withAddressRange(address, length, kIODirectionInOut, task);
+    if (!md) return false;
+    if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(md));
+        return false;
+    }
+    auto *map = kpi_IOMemoryDescriptor_map(md, 0u);
+    void *kv = map ? reinterpret_cast<void *>(kpi_IOMemoryMap_getVirtualAddress(map)) : nullptr;
+    BoEntry *bo = nullptr;
+    if (kv) {
+        kpi_IOLockLock(g.lock);
+        bo = map_descriptor_locked(kBoKindClient, md, length);
+        if (bo) {
+            bo->prepared = true;
+            bo->cpu_mapped = true;
+            bo->ext_md = md;
+            bo->iomap = map;
+            bo->kvaddr = kv;
+            bo->owner = owner;
+            out.handle = bo->handle;
+            out.gpu_va = bo->gpu_va;
+            out.aligned_size = bo->size_bytes;
+        }
+        kpi_IOLockUnlock(g.lock);
+    }
+    if (!bo) release_client_memory(md, map);
+    return bo != nullptr;
 }
 
 bool map_screen_buffer(uint32_t display, uint32_t index, uint64_t base, size_t bytes, BoCreateResult &out) noexcept {

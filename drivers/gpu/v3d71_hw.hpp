@@ -57,6 +57,8 @@ inline constexpr uintptr_t kKernelOwner = 0u;
 bool create_bo(size_t req_size, uintptr_t owner, BoCreateResult &out) noexcept;
 IOSurfaceRoot *surface_root() noexcept;
 bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreateResult &out) noexcept;
+/* Gives the GPU a program's own memory, without a copy. The address must start a 4 KiB page. */
+bool import_memory(uint64_t address, uint64_t length, task_t task, uintptr_t owner, BoCreateResult &out) noexcept;
 /* one of the two buffers of a display */
 bool map_screen_buffer(uint32_t display, uint32_t index, uint64_t phys_addr, size_t size_bytes,
                        BoCreateResult &out) noexcept;

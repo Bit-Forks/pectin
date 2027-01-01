@@ -10,6 +10,7 @@
  *   5: SUBMIT_CL  -> structIn (ClJobReq)  -> scalarOut[0]=elapsedUs
  *   6: SUBMIT_CSD -> structIn (CsdJobReq) -> scalarOut[0]=elapsedUs
  *   7: CACHE_SYNC -> scalarIn[0]=handle
+ *  24: IMPORT_MEMORY -> scalarIn[0]=address, [1]=length -> scalarOut as CREATE_BO
  *  32..36, 38: HEVC decoder, see hevc_uapi.h
  *  16: SCANOUT_ACQUIRE -> scalarIn[0]=timeout_us -> scalarOut[0]=back index, [1]=back gpuVa,
  *                         [2]=size, [3]=front index  (kIOReturnUnsupported: single buffer only)
@@ -310,6 +311,12 @@ uint32_t requested_display(const IOExternalMethodArguments &args) noexcept {
                 const auto task = client_task(self);
                 return v3d::import_iosurface(static_cast<uint32_t>(args->scalarInput[0]), task,
                                              uc_owner(self), buffer);
+            });
+        case PECTIN_IMPORT_MEMORY:
+            if (!args->scalarInput || args->scalarInputCount < 2u) return kIOReturnBadArgument;
+            return publish_buffer(*args, kIOReturnNotPermitted, [&](auto &buffer) {
+                return v3d::import_memory(args->scalarInput[0], args->scalarInput[1], client_task(self),
+                                          uc_owner(self), buffer);
             });
         case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO([display]) -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size[, [5]=nits of white in HDR10, 0 in SDR] */
             if (!args->scalarOutput || args->scalarOutputCount < 5u) return kIOReturnBadArgument;
