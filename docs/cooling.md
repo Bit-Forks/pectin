@@ -66,6 +66,14 @@ The [SMC interface](../drivers/sensors/smc_keys.hpp) provides the fan keys of a 
 
 Key names are case-sensitive. RPM values use four-byte little-endian floats. Manual mode comes first, then the target.
 
+## Energy modes
+
+**System Settings > Energy** and `sudo pmset -a powermode` switch between the modes of macOS: 0 is Automatic and 2 High Power. macOS keeps the choice after a restart.
+
+- **High Power** starts every step of the fan curve 10 °C sooner. The clocks stay the same. macOS offers it only if the Pi has a fan that Pectin controls.
+
+The protection against overheating works the same in every mode.
+
 ## Faults and validation
 
 | Symptom | What to check |

@@ -178,6 +178,7 @@ struct ifnet_model_params {
 };
 static_assert(sizeof(ifnet_model_params) == 16);
 struct OSObject;
+struct OSSymbol;
 struct OSMetaClass;
 struct OSDictionary;
 struct OSArray;
@@ -392,6 +393,7 @@ int kpi_OSMetaClass_postModLoad(void *loadHandle);
 void kpi_OSMetaClass_ctor(pectin::OSMetaClass *self, const char *className,
                           const pectin::OSMetaClass *superClass, unsigned int classSize);
 void kpi_OSMetaClass_instanceConstructed(const pectin::OSMetaClass *self);
+const pectin::OSSymbol *kpi_OSSymbol_withCString(const char *name);
 void kpi_OSObject_retain(const pectin::OSObject *self);
 void kpi_OSObject_release(const pectin::OSObject *self);
 pectin::OSData *kpi_OSData_withBytes(const void *bytes, unsigned int numBytes);
