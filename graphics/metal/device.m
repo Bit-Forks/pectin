@@ -501,8 +501,8 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     void *_iosurface;
     uint32_t _ioLockOpts;
     mach_vm_address_t _ownedBoMap;   /* only successful IOConnectMapMemory64 of our own BO */
-    /* a buffer in a heap uses a range of the heap's BO; _noMap: a BO of its own the CPU has not
-     * asked for (private storage). Both get _contents from rv_buf_cpu, when something needs it: memory the
+    /* a buffer in a heap uses a range of the heap's BO; _rvNoMap: a BO of its own the CPU has not
+     * asked for yet (every buffer of an application). Both get _contents from rv_buf_cpu, when something needs it: memory the
      * CPU never maps needs no cache maintenance around every GPU job. */
     PectinV3DHeap *_rvHeap;
     NSUInteger _rvHeapOff;
@@ -13440,9 +13440,9 @@ static BOOL rv_known_caller(struct callers *callers, const void *address, int (*
     return q;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options {
-    /* private storage (2 << 4): the app gets no pointer, so the CPU maps it only if the driver needs to */
-    PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length
-                                                           noMap:!gIsWindowServer && (options & 0xF0u) == 0x20u];
+    /* The CPU maps a buffer when the app asks for its contents, or the driver needs them. Many buffers only carry
+     * results from one GPU job to the next, in shared storage too, and then need no cache maintenance. */
+    PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length noMap:!gIsWindowServer];
     if (b) b->_storageMode = (options >> 4) & 0xFu;
     return b;
 }
