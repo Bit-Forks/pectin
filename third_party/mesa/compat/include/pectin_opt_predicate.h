@@ -46,6 +46,26 @@ predicate_can(const struct qinst *def)
                (q->alu.mul.op == V3D_QPU_M_FMUL || q->alu.mul.op == V3D_QPU_M_UMUL24 || q->alu.mul.op == V3D_QPU_M_SMUL24);
 }
 
+/* UMUL24 and SMUL24 add what the MULTOP before them left in rtop. That register is lost at a thread switch, so the two
+ * halves of a 32-bit multiplication stay together.
+ */
+static bool
+predicate_reads_rtop(const struct qblock *block, const struct qinst *def)
+{
+        if (def->qpu.alu.mul.op != V3D_QPU_M_UMUL24 && def->qpu.alu.mul.op != V3D_QPU_M_SMUL24)
+                return false;
+        for (const struct list_head *at = def->link.prev; at != &block->instructions; at = at->prev) {
+                const struct v3d_qpu_instr *q = &list_entry(at, struct qinst, link)->qpu;
+                if (q->type != V3D_QPU_INSTR_TYPE_ALU)
+                        continue;
+                if (q->alu.mul.op == V3D_QPU_M_MULTOP)
+                        return true;
+                if (q->sig.thrsw || q->alu.mul.op == V3D_QPU_M_UMUL24 || q->alu.mul.op == V3D_QPU_M_SMUL24)
+                        return false;
+        }
+        return false;
+}
+
 bool
 vir_opt_predicate(struct v3d_compile *c)
 {
@@ -70,7 +90,7 @@ vir_opt_predicate(struct v3d_compile *c)
                                 alu->add.op == V3D_QPU_A_MOV && alu->add.output_pack == V3D_QPU_PACK_NONE && alu->add.a.unpack == V3D_QPU_UNPACK_NONE :
                                 alu->add.op == V3D_QPU_A_NOP && alu->mul.op == V3D_QPU_M_MOV && alu->mul.output_pack == V3D_QPU_PACK_NONE && alu->mul.a.unpack == V3D_QPU_UNPACK_NONE;
                         struct qinst *def = c->defs[mov->src[0].index];
-                        if (!plain || !def || !predicate_can(def))
+                        if (!plain || !def || !predicate_can(def) || predicate_reads_rtop(block, def))
                                 continue;
                         /* close before it in this block, and what it reads stays as it is up to here */
                         struct qinst *at = mov;
