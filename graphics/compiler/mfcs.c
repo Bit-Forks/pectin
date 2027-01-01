@@ -9403,9 +9403,11 @@ mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p)
 }
 
 int
-mfrp_pipeline_fragment_writes(const struct mfrp_pipeline *p)
+mfrp_pipeline_fragment_writes(struct mfrp_pipeline *p)
 {
-   return !p->fs.read_only;
+   /* Only the translation tells. If it fails, the draw reports that. */
+   char err[256];
+   return rp_ensure_translated(p, err, sizeof(err)) && !p->fs.read_only;
 }
 
 uint32_t
