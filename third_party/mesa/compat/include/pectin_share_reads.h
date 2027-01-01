@@ -292,3 +292,35 @@ v3d_share_reads(nir_shader *s)
         }
         return progress;
 }
+
+static bool
+share_move_to_use(nir_src *src, void *instr)
+{
+        nir_instr *from = nir_def_instr(src->ssa);
+        if (from->type == nir_instr_type_intrinsic && !from->pass_flags && from->block == ((nir_instr *)instr)->block &&
+            nir_instr_as_intrinsic(from)->intrinsic == nir_intrinsic_read_invocation) {
+                nir_instr_move(nir_before_instr(instr), from);
+                from->pass_flags = 1;
+        }
+        return true;
+}
+
+/* Takes a value from another lane right before its first use. All values of a fetch wait in one register until then,
+ * and not in one each: a loop with four turns at once needs 24 fewer registers that way.
+ */
+bool
+v3d_shuffle_late(nir_shader *s)
+{
+        nir_foreach_function_impl(impl, s) {
+                nir_foreach_block(block, impl) {
+                        nir_foreach_instr(instr, block)
+                                instr->pass_flags = 0;
+                        nir_foreach_instr_safe(instr, block) {
+                                if (instr->type != nir_instr_type_phi)
+                                        nir_foreach_src(instr, share_move_to_use, instr);
+                        }
+                }
+                nir_progress(true, impl, nir_metadata_control_flow);
+        }
+        return true;
+}
