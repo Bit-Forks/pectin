@@ -2,6 +2,7 @@
 // that Pectin's own kernels do (graphics/compiler/mfcs_conv2d.metal, mfcs_depthwise.metal and mfcs_matmul.metal) and
 // in some that stay with Apple's. Every result is compared with a plain loop on the CPU. The error allowed is a part
 // of the largest value in the result: 2e-3 with 16-bit floats, 1e-5 with 32-bit. This program passes on an Apple GPU.
+// MPSGraph fuses pixel shuffles, transpositions and reshapes into the convolution, so its arrays have other shapes then.
 // The same for MPSImageConvolution with separable weights wider than nine pixels (mfcs_filter.metal).
 // clang -O2 -fobjc-arc -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework Foundation network_layers.m
 #import <Foundation/Foundation.h>
@@ -12,7 +13,9 @@
 
 enum kind { CONVOLUTION, DEPTHWISE, PRODUCT };
 enum padding { SAME, VALID, UNEVEN };                     // UNEVEN: 2 left, 0 right, 1 above, 3 below
-enum extra { NOTHING, BIAS, GROUPS };                     // added values and a ReLU, or two groups
+// BIAS: added values and a ReLU, GROUPS: two groups, EACH: a group per channel. SHUFFLED, TURNED and FLAT change the
+// order of the result, FROM_TURNED that of the source. SEPARABLE: EACH between two 1 x 1 convolutions, from and to 64.
+enum extra { NOTHING, BIAS, GROUPS, EACH, SHUFFLED, TURNED, FLAT, FROM_TURNED, SEPARABLE };
 
 // For a product: width and height of the result, in is the length of the sums, out the number of matrices.
 static const struct layer {
@@ -37,6 +40,29 @@ static const struct layer {
     {CONVOLUTION, 64, 48, 32, 32, 3, 1, 1, SAME, false, BIAS, true},
     {CONVOLUTION, 3, 3, 32, 32, 3, 1, 1, SAME, false, NOTHING, false},
     {CONVOLUTION, 128, 128, 3, 1, 7, 1, 1, SAME, false, BIAS, false},
+    {CONVOLUTION, 64, 48, 32, 32, 3, 3, 2, SAME, false, NOTHING, false},
+    {CONVOLUTION, 64, 48, 15, 32, 3, 2, 3, UNEVEN, true, NOTHING, true},
+    {CONVOLUTION, 48, 48, 64, 252, 3, 1, 1, SAME, false, NOTHING, true},
+    {CONVOLUTION, 20, 24, 30, 301, 3, 1, 1, SAME, true, NOTHING, false},
+    {CONVOLUTION, 320, 320, 3, 32, 3, 2, 1, SAME, false, BIAS, true},
+    {CONVOLUTION, 48, 48, 64, 256, 3, 1, 1, SAME, false, SHUFFLED, true},
+    {CONVOLUTION, 48, 48, 64, 64, 3, 1, 1, SAME, false, SHUFFLED, true},
+    {CONVOLUTION, 48, 32, 16, 32, 3, 1, 1, SAME, true, SHUFFLED, false},
+    {CONVOLUTION, 48, 32, 16, 32, 3, 1, 1, SAME, false, TURNED, true},
+    {CONVOLUTION, 48, 32, 16, 32, 3, 1, 1, SAME, true, TURNED, true},
+    {CONVOLUTION, 32, 32, 32, 32, 3, 1, 1, SAME, false, TURNED, true},
+    {CONVOLUTION, 48, 32, 16, 32, 3, 1, 1, SAME, false, FROM_TURNED, true},
+    {CONVOLUTION, 48, 32, 16, 32, 3, 1, 1, SAME, true, FROM_TURNED, false},
+    {CONVOLUTION, 32, 32, 32, 32, 3, 1, 1, SAME, true, FROM_TURNED, true},
+    {CONVOLUTION, 48, 32, 16, 32, 3, 1, 1, SAME, false, FLAT, false},
+    {CONVOLUTION, 32, 32, 32, 32, 1, 1, 1, SAME, true, TURNED, false},
+    {CONVOLUTION, 40, 40, 384, 384, 3, 1, 1, SAME, false, EACH, true},
+    {CONVOLUTION, 80, 80, 192, 192, 3, 2, 1, SAME, true, EACH, false},
+    {CONVOLUTION, 32, 18, 384, 384, 3, 1, 4, SAME, false, EACH, true},
+    {CONVOLUTION, 40, 40, 384, 384, 3, 1, 1, SAME, false, SEPARABLE, true},
+    {CONVOLUTION, 32, 18, 192, 192, 3, 1, 2, SAME, false, SEPARABLE, true},
+    {CONVOLUTION, 80, 80, 192, 192, 3, 2, 1, SAME, false, SEPARABLE, true},
+    {CONVOLUTION, 40, 40, 384, 384, 3, 1, 1, SAME, true, SEPARABLE, true},
     {DEPTHWISE, 64, 48, 32, 32, 3, 1, 1, SAME, false, NOTHING, false},
     {DEPTHWISE, 64, 48, 32, 32, 3, 2, 1, SAME, false, NOTHING, false},
     {DEPTHWISE, 61, 47, 30, 30, 3, 1, 1, VALID, false, BIAS, false},
@@ -56,8 +82,16 @@ static const struct layer {
     {PRODUCT, 30, 50, 20, 3, .extra = BIAS, .is_float = true},
     {PRODUCT, 128, 128, 64, 1},
     {PRODUCT, 300, 196, 300, 1, .extra = BIAS},
+    {PRODUCT, 33, 50, 21, 1},
+    {PRODUCT, 131, 75, 40, 2},
+    {PRODUCT, 7, 200, 64, 1},
+    {PRODUCT, 1030, 70, 41, 1, .is_float = true},
+    {PRODUCT, 960, 576, 160, 1, .is_float = true},
+    {PRODUCT, 64, 2304, 128, 1, .is_float = true},
 };
 static const char *const kKinds[] = {"convolution", "depthwise", "product"};
+static const char *const kExtras[] = {"", ", bias", ", 2 groups", ", a group per channel", ", pixel shuffle", ", turned result",
+                                      ", flat result", ", turned source", ", between 1 x 1"};
 
 static size_t count(NSArray<NSNumber *> *shape) {
     size_t n = 1;
@@ -88,6 +122,45 @@ static float *values(size_t n) {
     return v;
 }
 
+static int groups_of(const struct layer *l) {
+    return l->kind == DEPTHWISE || l->extra == EACH || l->extra == SEPARABLE ? l->in : l->extra == GROUPS ? 2 : 1;
+}
+
+static int result_side(const struct layer *l, int size, int padding) {
+    return l->padding == SAME ? (size + l->stride - 1) / l->stride
+                              : (size + (l->padding == VALID ? 0 : padding) - (l->kernel - 1) * l->dilation - 1) / l->stride + 1;
+}
+
+// A layer's picture with the channels first, or last, in the other order
+static float *other_order(const float *v, int width, int height, int channels, bool first) {
+    float *to = malloc((size_t)width * height * channels * sizeof(*to));
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            for (int c = 0; c < channels; c++) {
+                const size_t a = ((size_t)c * height + y) * width + x, b = ((size_t)y * width + x) * channels + c;
+                to[first ? b : a] = v[first ? a : b];
+            }
+    return to;
+}
+
+// The result as SHUFFLED and TURNED order it
+static float *in_order(const struct layer *l, const float *v, int width, int height) {
+    float *to = malloc((size_t)width * height * l->out * sizeof(*to));
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            for (int c = 0; c < l->out; c++) {
+                size_t at;
+                if (l->extra == SHUFFLED) {
+                    const size_t sy = y * 2 + c % 4 / 2, sx = x * 2 + c % 2, n = l->out / 4;
+                    at = l->channels_first ? (c / 4 * (height * 2) + sy) * width * 2 + sx : (sy * width * 2 + sx) * n + c / 4;
+                } else {
+                    at = l->channels_first ? ((size_t)x * height + y) * l->out + c : ((size_t)c * width + x) * height + y;
+                }
+                to[at] = v[l->channels_first ? ((size_t)c * height + y) * width + x : ((size_t)y * width + x) * l->out + c];
+            }
+    return to;
+}
+
 static int before(const struct layer *l, int size, int result, bool down) {
     if (l->padding != SAME)
         return l->padding == VALID ? 0 : down ? 1 : 2;
@@ -106,7 +179,7 @@ static void on_cpu(const struct layer *l, const float *a, const float *b, const 
                 }
         return;
     }
-    const int groups = l->kind == DEPTHWISE ? l->in : l->extra == GROUPS ? 2 : 1, in = l->in / groups, k = l->kernel;
+    const int groups = groups_of(l), in = l->in / groups, k = l->kernel;
     const int left = before(l, l->width, width, false), top = before(l, l->height, height, true);
     for (int y = 0; y < height; y++)
         for (int x = 0; x < width; x++)
@@ -127,19 +200,43 @@ static void on_cpu(const struct layer *l, const float *a, const float *b, const 
             }
 }
 
+static void clamp6(float *v, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        v[i] = fminf(fmaxf(v[i], 0), 6);
+}
+
+// v: the source and the weights of the three layers
+static void separable_on_cpu(const struct layer *l, float *const v[4], int width, int height, float *out) {
+    const struct layer first = {CONVOLUTION, l->width, l->height, 64, l->in, 1, 1, 1, SAME, l->channels_first};
+    const struct layer last = {CONVOLUTION, width, height, l->out, 64, 1, 1, 1, SAME, l->channels_first};
+    const size_t n = (size_t)l->width * l->height * l->in, m = (size_t)width * height * l->out;
+    float *a = malloc(n * 4), *b = malloc(m * 4);
+    on_cpu(&first, v[0], v[1], NULL, l->width, l->height, a);
+    clamp6(a, n);
+    on_cpu(l, a, v[2], NULL, width, height, b);
+    clamp6(b, m);
+    on_cpu(&last, b, v[3], NULL, width, height, out);
+    free(a), free(b);
+}
+
 static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
     const MPSDataType type = l->is_float ? MPSDataTypeFloat32 : MPSDataTypeFloat16;
-    const int k = l->kernel, groups = l->extra == GROUPS ? 2 : 1;
+    const int k = l->kernel, groups = l->kind == DEPTHWISE ? 1 : groups_of(l), in = l->extra == SEPARABLE ? 64 : l->in;
     NSArray *shape_a, *shape_b, *shape_bias = @[ @1 ];
     if (l->kind == PRODUCT) {
         shape_a = @[ @(l->out), @(l->height), @(l->in) ];
         shape_b = @[ @(l->out), @(l->in), @(l->width) ];
     } else {
-        shape_a = l->channels_first ? @[ @1, @(l->in), @(l->height), @(l->width) ] : @[ @1, @(l->height), @(l->width), @(l->in) ];
+        shape_a = l->channels_first ? @[ @1, @(in), @(l->height), @(l->width) ] : @[ @1, @(l->height), @(l->width), @(in) ];
         shape_b = l->kind == DEPTHWISE ? @[ @(k), @(k), @(l->in), @1 ] : @[ @(k), @(k), @(l->in / groups), @(l->out) ];
         shape_bias = l->channels_first ? @[ @1, @(l->out), @1, @1 ] : @[ @1, @1, @1, @(l->out) ];
     }
     float *a = values(count(shape_a)), *b = values(count(shape_b)), *bias = values(l->out);
+    float *fed = a, *first_weights = l->extra == SEPARABLE ? values(64 * l->in) : NULL, *last_weights = l->extra == SEPARABLE ? values(64 * l->out) : NULL;
+    if (l->extra == FROM_TURNED) {
+        fed = other_order(a, l->width, l->height, in, l->channels_first);
+        shape_a = l->channels_first ? @[ @1, @(l->height), @(l->width), @(in) ] : @[ @1, @(in), @(l->height), @(l->width) ];
+    }
 
     MPSGraph *graph = [MPSGraph new];
     MPSGraphTensor *(^constant)(const float *, NSArray *) = ^(const float *v, NSArray *shape) {
@@ -151,12 +248,28 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
         return [[MPSGraphTensorData alloc] initWithMTLBuffer:buffer shape:shape dataType:type];
     };
     MPSGraphTensor *source = [graph placeholderWithShape:shape_a dataType:type name:nil], *result;
-    NSMutableDictionary *feeds = [@{source : feed(a, shape_a)} mutableCopy];
+    NSMutableDictionary *feeds = [@{source : feed(fed, shape_a)} mutableCopy];
     const MPSGraphTensorNamedDataLayout layout =
         l->channels_first ? MPSGraphTensorNamedDataLayoutNCHW : MPSGraphTensorNamedDataLayoutNHWC;
     const MPSGraphPaddingStyle style = l->padding == SAME    ? MPSGraphPaddingStyleTF_SAME
                                        : l->padding == VALID ? MPSGraphPaddingStyleTF_VALID
                                                              : MPSGraphPaddingStyleExplicit;
+    if (l->extra == FROM_TURNED) {
+        source = [graph transposeTensor:source dimension:l->channels_first ? 2 : 1 withDimension:l->channels_first ? 3 : 2 name:nil];
+        source = [graph transposeTensor:source dimension:l->channels_first ? 1 : 2 withDimension:l->channels_first ? 2 : 3 name:nil];
+    }
+    MPSGraphTensor *(^point)(MPSGraphTensor *, const float *, int, int) = ^(MPSGraphTensor *t, const float *v, int from, int to) {
+        MPSGraphConvolution2DOpDescriptor *d = [MPSGraphConvolution2DOpDescriptor
+            descriptorWithStrideInX:1 strideInY:1 dilationRateInX:1 dilationRateInY:1 groups:1 paddingStyle:MPSGraphPaddingStyleTF_VALID
+                         dataLayout:layout weightsLayout:MPSGraphTensorNamedDataLayoutHWIO];
+        return [graph convolution2DWithSourceTensor:t weightsTensor:constant(v, @[ @1, @1, @(from), @(to) ]) descriptor:d name:nil];
+    };
+    MPSGraphTensor *(^six)(MPSGraphTensor *) = ^(MPSGraphTensor *t) {
+        return [graph clampWithTensor:t minValueTensor:[graph constantWithScalar:0 dataType:type]
+                       maxValueTensor:[graph constantWithScalar:6 dataType:type] name:nil];
+    };
+    if (l->extra == SEPARABLE)
+        source = six(point(source, first_weights, 64, l->in));
     if (l->kind == PRODUCT) {
         MPSGraphTensor *second = [graph placeholderWithShape:shape_b dataType:type name:nil];
         feeds[second] = feed(b, shape_b);
@@ -180,17 +293,37 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
         result = [graph additionWithPrimaryTensor:result secondaryTensor:constant(bias, shape_bias) name:nil];
         result = [graph reLUWithTensor:result name:nil];
     }
+    const int down = l->channels_first ? 2 : 1;
+    if (l->extra == SHUFFLED)
+        result = [graph depthToSpace2DTensor:result widthAxis:down + 1 heightAxis:down depthAxis:l->channels_first ? 1 : 3
+                                   blockSize:2 usePixelShuffleOrder:YES name:nil];
+    else if (l->extra == TURNED)
+        result = [graph transposeTensor:result dimension:1 withDimension:3 name:nil];
+    else if (l->extra == FLAT)
+        result = [graph reshapeTensor:result withShape:@[ @1, @-1, @(l->out) ] name:nil];
+    else if (l->extra == SEPARABLE)
+        result = point(six(result), last_weights, l->out, 64);
 
     MPSGraphTensorData *done = [graph runWithMTLCommandQueue:queue feeds:feeds targetTensors:@[ result ]
                                             targetOperations:nil][result];
     NSArray<NSNumber *> *shape = done.shape;
-    const bool first = l->channels_first || l->kind == PRODUCT;
-    const int width = shape[first ? shape.count - 1 : 2].intValue, height = shape[first ? shape.count - 2 : 1].intValue;
+    const int width = l->kind == PRODUCT ? l->width : result_side(l, l->width, 2);
+    const int height = l->kind == PRODUCT ? l->height : result_side(l, l->height, 4);
     const size_t n = count(shape);
     NSMutableData *got = [NSMutableData dataWithLength:n * (l->is_float ? 4 : 2)];
     [done.mpsndarray readBytes:got.mutableBytes strideBytes:nil];
     float *want = malloc(n * sizeof(*want));
-    on_cpu(l, a, b, bias, width, height, want);
+    if (n != (size_t)width * height * (l->extra == SEPARABLE ? 64 : l->out))
+        return printf("FAIL a result of %zu values\n", n), false;
+    if (l->extra == SEPARABLE)
+        separable_on_cpu(l, (float *const[]){a, first_weights, b, last_weights}, width, height, want);
+    else
+        on_cpu(l, a, b, bias, width, height, want);
+    if (l->extra == SHUFFLED || l->extra == TURNED) {
+        float *ordered = in_order(l, want, width, height);
+        free(want);
+        want = ordered;
+    }
 
     double largest = 0, error = 0;
     for (size_t i = 0; i < n; i++) {
@@ -200,12 +333,14 @@ static bool run(id<MTLCommandQueue> queue, const struct layer *l) {
         if (error == INFINITY)
             break;
     }
-    free(a), free(b), free(bias), free(want);
+    if (fed != a)
+        free(fed);
+    free(a), free(b), free(bias), free(want), free(first_weights), free(last_weights);
     const bool ok = error <= largest * (l->is_float ? 1e-5 : 2e-3);
     printf("%s %-11s %dx%d, %d to %d", ok ? "ok  " : "FAIL", kKinds[l->kind], l->width, l->height, l->in, l->out);
     if (l->kind != PRODUCT)
         printf(", kernel %d, stride %d, dilation %d, channels %s", k, l->stride, l->dilation, l->channels_first ? "first" : "last");
-    printf("%s, %s: error %.1e\n", l->extra == BIAS ? ", bias" : l->extra == GROUPS ? ", 2 groups" : "",
+    printf("%s, %s: error %.1e\n", kExtras[l->extra],
            l->is_float ? "float" : "half", error / largest);
     return ok;
 }

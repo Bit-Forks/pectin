@@ -5870,6 +5870,68 @@ drop_extra_arguments(struct ctx *c, LLVMValueRef def, LLVMTypeRef want, const ch
    return w;
 }
 
+/* For mf_air_info.channels_at: the kernel builds the position from x, y, the channel and the image in this order, and
+ * then may shuffle it into the array's order. So the channel is what it put in last, but for the image (component 3).
+ * -1: another shape. fourth: where the last shuffle puts component 3, plus 1, or 0 without a shuffle. */
+static int
+position_channel_of(LLVMValueRef v, uint8_t *fourth)
+{
+   *fourth = 0;
+   for (unsigned i = 0; i < 4 && LLVMIsAShuffleVectorInst(v) && LLVMGetNumMaskElements(v) == 4; i++)
+      if (LLVMGetMaskValue(v, i) == 3)
+         *fourth = i + 1;
+   int to[4] = { 0, 1, 2, 3 };      /* where a component of v ends up; -1: nowhere */
+   for (;; v = LLVMGetOperand(v, 0)) {
+      if (LLVMIsAShuffleVectorInst(v) && LLVMGetNumMaskElements(v) == 4 && LLVMGetVectorSize(LLVMTypeOf(LLVMGetOperand(v, 0))) == 4) {
+         int from[4] = { -1, -1, -1, -1 };
+         for (unsigned i = 0; i < 4; i++) {
+            const int m = LLVMGetMaskValue(v, i);
+            if (m < 0 || m > 3 || from[m] >= 0)
+               return -1;
+            from[m] = to[i];
+         }
+         memcpy(to, from, sizeof(to));
+      } else if (LLVMIsAInsertElementInst(v) && LLVMIsAConstantInt(LLVMGetOperand(v, 2))) {
+         const uint64_t i = LLVMConstIntGetZExtValue(LLVMGetOperand(v, 2));
+         if (i > 3)
+            return -1;
+         if (to[i] != 3)
+            return to[i];
+      } else {
+         return -1;
+      }
+   }
+}
+
+/* Both only where all calls agree */
+static void
+position_channel(LLVMModuleRef mod, const char *fname, uint8_t *channel, uint8_t *fourth)
+{
+   int at = -2;
+   uint8_t last = 0;
+   for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
+      size_t len;
+      const char *name = LLVMGetValueName2(f, &len);
+      if (strncmp(name, fname, strlen(fname)) || name[strlen(fname)] != '.')
+         continue;
+      for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) {
+         LLVMValueRef call = LLVMGetUser(u);
+         if (!LLVMIsACallInst(call) || LLVMGetNumArgOperands(call) < 3)
+            continue;
+         LLVMValueRef v = LLVMGetArgOperand(call, 2);
+         LLVMTypeRef type = LLVMTypeOf(v);
+         if (LLVMGetTypeKind(type) != LLVMVectorTypeKind || LLVMGetVectorSize(type) != 4)
+            return;
+         uint8_t its_last;
+         const int its_at = position_channel_of(v, &its_last);
+         last = at == -2 || last == its_last ? its_last : 0xff;
+         at = at == -2 || at == its_at ? its_at : -1;
+      }
+   }
+   *channel = at >= 0 ? at + 1 : 0;
+   *fourth = last != 0xff ? last : 0;
+}
+
 /* Link the visible functions the module calls from 'linked' (the pipeline's
  * MTLLinkedFunctions) into c->mod. Each definition is renamed to a private
  * name, replaces the declaration its callers use and becomes internal, so the
@@ -6166,6 +6228,10 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
 
    /* Statically linked visible functions first: they become helpers of the
     * shader like its own, specialised and inlined with them below. */
+   if (linked_count) {
+      position_channel(c.mod, "prefixPrimary_f", &info->channels_at[0], &info->fourth_at[0]);
+      position_channel(c.mod, "postfixPrimary_f", &info->channels_at[1], &info->fourth_at[1]);
+   }
    if (!link_visible_functions(&c, lctx, linked, linked_count)) {
       if (!c.failed)
          snprintf(err, err_size, "linking visible functions failed");

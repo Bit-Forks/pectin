@@ -5609,23 +5609,34 @@ conv2d_by_four(const struct mfcs_bindings *bind, const struct conv2d_array *a, u
           !(a[i].offset[0] % 4 || a[i].strides[1] % 4 || a[i].strides[2] % 4 || a[i].strides[3] % 4 || bind->buffers[i].offset % 16);
 }
 
-/* The arrays' dimension that holds the channels, which Apple's kernel has in its code. 0: channel, x, y, image,
- * 2: x, y, channel, image. -1: another order, or the sizes leave it open. */
+/* The component of positions that holds the channels, which Apple's kernel has in its code. 0: channel, x, y, image,
+ * 2: x, y, channel, image. -1: not known. The sizes of both arrays tell it, unless MPSGraph fused an operation into the
+ * functions that gives an array another shape (a pixel shuffle, a transposition). Then the code has to (channels_at), and
+ * one of the arrays has to agree. fits: the source and the result are arrays as positions describe them. */
 static int
-conv2d_axis(const struct conv2d_array *a, const struct conv2d_params *q, unsigned result)
+conv2d_axis(const struct mfcs_pipeline *p, const struct conv2d_array *a, const struct conv2d_params *q, unsigned result, bool fits[2])
 {
-   bool fits[2];
+   bool source[2], destination[2];
    for (unsigned i = 0; i < 2; i++) {
       const unsigned c = i ? 2 : 0, x = i ? 0 : 1;
-      fits[i] = a[0].sizes[c] == q->input_channels && a[0].sizes[x] == q->source[0] && a[0].sizes[x + 1] == q->source[1] &&
-                a[result].sizes[c] == q->output_channels && a[result].sizes[x] == q->destination[0] &&
-                a[result].sizes[x + 1] == q->destination[1];
+      source[i] = a[0].sizes[c] == q->input_channels && a[0].sizes[x] == q->source[0] && a[0].sizes[x + 1] == q->source[1];
+      destination[i] = a[result].sizes[c] == q->output_channels && a[result].sizes[x] == q->destination[0] &&
+                       a[result].sizes[x + 1] == q->destination[1];
    }
    const uint32_t *w = a[1].sizes;
-   if (fits[0] == fits[1] || w[0] != q->output_channels || w[1] != q->input_channels || w[2] != q->kernel_width ||
-       w[3] != q->kernel_height)
+   if (w[0] != q->output_channels || w[1] != q->input_channels || w[2] != q->kernel_width || w[3] != q->kernel_height)
       return -1;
-   return fits[0] ? 0 : 2;
+   int axis = -1;
+   if ((source[0] && destination[0]) != (source[1] && destination[1]))
+      axis = source[0] && destination[0] ? 0 : 2;
+   const uint8_t *at = p->info.channels_at;
+   if (axis < 0 && at[0] == at[1] && (at[0] == 1 || at[0] == 3) && (source[at[0] >> 1] || destination[at[0] >> 1]))
+      axis = at[0] - 1;
+   if (axis < 0)
+      return -1;
+   fits[0] = source[axis >> 1];
+   fits[1] = destination[axis >> 1];
+   return axis;
 }
 
 /* 1 or 0 as mfcs_dispatch, -1: Apple's kernel has to run */
@@ -5641,10 +5652,11 @@ conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
    memcpy(&q, pb->bytes, sizeof(q));
    memcpy(a, ab->bytes, c->buffers * sizeof(a[0]));
    const uint64_t pixels = (uint64_t)q.destination[0] * q.destination[1], taps = (uint64_t)q.kernel_width * q.kernel_height;
-   const int axis = conv2d_axis(a, &q, c->buffers - 1);
-   logf_("mfcs: convolution %ux%ux%u, %ux%u taps, groups %u, step %ux%u, to %ux%ux%u, images %u, axis %d, groups %ux%ux%u",
+   bool fits[2] = { false, false };
+   const int axis = conv2d_axis(p, a, &q, c->buffers - 1, fits);
+   logf_("mfcs: convolution %ux%ux%u, %ux%u taps, groups %u, step %ux%u, to %ux%ux%u, images %u, axis %d (%u %u), groups %ux%ux%u",
          q.source[0], q.source[1], q.input_channels, q.kernel_width, q.kernel_height, q.groups, q.strides[0], q.strides[1],
-         q.destination[0], q.destination[1], q.output_channels, q.images, axis, tgs[0], tgs[1], tgs[2]);
+         q.destination[0], q.destination[1], q.output_channels, q.images, axis, p->info.channels_at[0], p->info.channels_at[1], tgs[0], tgs[1], tgs[2]);
    if (axis < 0 || q.groups != 1 || tgs[2] != q.images || !q.images || !q.strides[0] || !q.strides[1])
       return -1;
    /* The weights are read once more to put them in order. With few pixels that doesn't pay. */
@@ -5697,8 +5709,8 @@ conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
             a[i].sizes[3], a[i].offset[0], a[i].offset[1], a[i].offset[2], a[i].offset[3], a[i].strides[0], a[i].strides[1],
             a[i].strides[2], a[i].strides[3], bind->buffers[i].offset);
    struct conv2d_values v = { .result = c->buffers - 1 };
-   v.read4 = axis == 0 && a[0].strides[0] == 1 && q.input_channels % 4 == 0 && conv2d_by_four(bind, a, 0);
-   v.write4 = axis == 0 && a[v.result].strides[0] == 1 && q.output_channels % 4 == 0;
+   v.read4 = axis == 0 && fits[0] && a[0].strides[0] == 1 && q.input_channels % 4 == 0 && conv2d_by_four(bind, a, 0);
+   v.write4 = axis == 0 && fits[1] && a[v.result].strides[0] == 1 && q.output_channels % 4 == 0;
    for (unsigned i = 2; i < c->buffers; i++)
       v.write4 &= conv2d_by_four(bind, a, i);
    v.variant[0] = c->buffers;
@@ -5787,23 +5799,34 @@ depthwise_create(const struct mfcs_pipeline *p, const struct mfrp_linked_functio
 }
 
 /* The arrays' dimension with the channels, which Apple's kernel has in its code: 0-3, the others are x, y, z
- * in order. -1: the sizes leave it open. */
+ * in order. -1: not known. As in conv2d_axis the sizes tell it, or else the code and the weights' sizes: a layer
+ * between two matrix products reads and writes arrays with all pixels in one dimension. */
 static int
-depthwise_axis(const struct conv2d_array *a, const struct depthwise_params *q, unsigned result)
+depthwise_axis(const struct mfcs_pipeline *p, const struct conv2d_array *a, const struct depthwise_params *q, unsigned result)
 {
-   int axis = -1;
+   int axis = -1, weights = -1;
    for (unsigned i = 0; i < 4; i++) {
-      bool fits = a[1].sizes[i] == (uint32_t)q->destination[3];
+      bool fits = a[1].sizes[i] == (uint32_t)q->destination[3], others = fits;
       for (unsigned d = 0, k = 0; d < 4; d++) {
          const unsigned from = d == i ? 3 : k++;
          fits &= a[0].sizes[d] == (uint32_t)q->source[from] && a[result].sizes[d] == (uint32_t)q->destination[from] &&
                  (d == i || a[1].sizes[d] == q->kernel[from]);
+         others &= d == i || a[1].sizes[d] == q->kernel[from];
       }
+      if (others)
+         weights = weights == -1 ? (int)i : -2;
       if (fits && axis >= 0)
          return -1;
       if (fits)
          axis = i;
    }
+   /* depthwiseConv_3x3 shuffles x, y, z, channel into the arrays' order. */
+   const uint8_t *at = p->info.fourth_at;
+   const int code = !strncmp(p->name, "depthwiseConv3d_cFirst", 22) ? 0 : !strcmp(p->name, "depthwiseConv_3x3") && at[0] == at[1] ? at[0] - 1 : -1;
+   if (axis < 0 && weights >= 0 && code == weights)
+      axis = weights;
+   else if (axis >= 0 && code >= 0 && axis != code)
+      logf_("mfcs: %s: channels in dimension %d by the sizes, %d by the code", p->name, axis, code);
    return axis;
 }
 
@@ -5820,12 +5843,16 @@ depthwise_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bi
       return -1;
    memcpy(&q, pb->bytes, sizeof(q));
    memcpy(a, ab->bytes, c->buffers * sizeof(a[0]));
-   const int axis = depthwise_axis(a, &q, c->buffers - 1);
-   logf_("mfcs: depthwise %dx%dx%dx%d to %dx%dx%dx%d, offsets %d %d %d, %ux%ux%u taps, step %ux%ux%u, apart %ux%ux%u, axis %d, "
+   const int axis = depthwise_axis(p, a, &q, c->buffers - 1);
+   logf_("mfcs: depthwise %dx%dx%dx%d to %dx%dx%dx%d, offsets %d %d %d, %ux%ux%u taps, step %ux%ux%u, apart %ux%ux%u, axis %d (%u %u), "
          "groups %ux%ux%u of %ux%ux%u", q.source[0], q.source[1], q.source[2], q.source[3], q.destination[0], q.destination[1],
          q.destination[2], q.destination[3], q.offsets[0], q.offsets[1], q.offsets[2], q.kernel[0], q.kernel[1], q.kernel[2],
-         q.strides[0], q.strides[1], q.strides[2], q.dilations[0], q.dilations[1], q.dilations[2], axis, tgs[0], tgs[1], tgs[2],
+         q.strides[0], q.strides[1], q.strides[2], q.dilations[0], q.dilations[1], q.dilations[2], axis, p->info.fourth_at[0], p->info.fourth_at[1], tgs[0], tgs[1], tgs[2],
          tpg[0], tpg[1], tpg[2]);
+   for (unsigned i = 0; i < c->buffers; i++)
+      logf_("mfcs:   array %u: %u %u %u %u from %u %u %u %u, strides %u %u %u %u, at 0x%x", i, a[i].sizes[0], a[i].sizes[1], a[i].sizes[2],
+            a[i].sizes[3], a[i].offset[0], a[i].offset[1], a[i].offset[2], a[i].offset[3], a[i].strides[0], a[i].strides[1],
+            a[i].strides[2], a[i].strides[3], bind->buffers[i].offset);
    const uint32_t rows = 4, kernel = 5, span = 11;    /* mfcs_depthwise.metal ROWS, KERNEL, SPAN */
    if (axis < 0 || q.source[2] != q.destination[2] || q.source[3] != q.destination[3] || q.kernel[2] != 1 || q.strides[2] != 1 ||
        q.offsets[2] || !q.kernel[0] || !q.kernel[1] || q.kernel[0] > kernel || q.kernel[1] > kernel || !q.strides[0] ||
