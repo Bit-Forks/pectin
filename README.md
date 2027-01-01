@@ -64,7 +64,7 @@ Up to [120 fps](https://github.com/Cosmo/pectin/commit/890c130) on a high refres
 | --- | --- | --- |
 | Desktop graphics | Works | GPU-accelerated, with a hardware cursor on both displays. Moving large windows can still stutter. |
 | Metal apps | Partial | Rendering and compute work. App compatibility varies, and compiling new shaders can cause pauses. |
-| Safari | Partial | Some icons can be missing. [Issue 29](https://github.com/Cosmo/pectin/issues/29) has a workaround. |
+| Safari | Works | Draws pages and WebGL on the GPU. |
 | HEVC playback | Works | Decoded in hardware. |
 
 ## Network
