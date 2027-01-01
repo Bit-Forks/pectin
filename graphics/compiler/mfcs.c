@@ -18,6 +18,8 @@
 #include <string.h>
 
 #include "air2nir.h"
+#include "mfcs_conv2d_air.h"
+#include "mfcs_conv2d_weights_air.h"
 #include "mfv3d.h"
 #include "mfv3d_iokit.h"
 
@@ -379,6 +381,7 @@ struct mfcs_pipeline {
    uint32_t users;
    uint8_t digest[32];
    struct mfcs_pipeline *share_next;
+   struct conv2d *conv2d;          /* MetalPerformanceShaders' convolution: what runs in its place */
 };
 
 static bool
@@ -599,12 +602,20 @@ pipeline_create(const void *bitcode, size_t size, const char *name, const struct
    return p;
 }
 
+static struct conv2d *conv2d_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count);
+static void conv2d_free(struct conv2d *c);
+static int conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3],
+                           char *err, size_t err_size);
+
 struct mfcs_pipeline *
 mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
                             const struct mf_air_constants *constants, const struct mfrp_linked_function *linked,
                             unsigned linked_count, char *err, size_t err_size)
 {
-   return pipeline_create(bitcode, size, name, constants, linked, linked_count, false, err, err_size);
+   struct mfcs_pipeline *p = pipeline_create(bitcode, size, name, constants, linked, linked_count, false, err, err_size);
+   if (p && linked_count && !strcmp(name, "ndArrayConvolution2D"))
+      p->conv2d = conv2d_create(p, linked, linked_count);
+   return p;
 }
 
 struct mfcs_pipeline *
@@ -641,6 +652,7 @@ mfcs_pipeline_create_raw(const void *bitcode, size_t size, const char *name,
 static void
 pipeline_free(struct mfcs_pipeline *p)
 {
+   conv2d_free(p->conv2d);
    pthread_mutex_lock(&g_lock);
    for (struct variant *v = p->variants, *n; v; v = n) {
       n = v->next;
@@ -4879,6 +4891,11 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    }
    if (!tgs[0] || !tgs[1] || !tgs[2])
       return 1;
+   if (p->conv2d && !grid) {
+      const int ran = conv2d_dispatch(p, bind, tgs, err, err_size);
+      if (ran >= 0)
+         return ran;
+   }
    struct variant_key key;
    memset(&key, 0, sizeof(key));
    if (!choose_local(p, tpg, key.local, &key.coarsened)) {
@@ -5252,6 +5269,284 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    else
       logf_("mfcs: %s", err);
    pthread_mutex_unlock(&g_lock);
+   return ok;
+}
+
+/* ---- MetalPerformanceShaders' 2D convolution ----------------------------- *
+ *
+ * ndArrayConvolution2D does much of the work of MPSGraph and Core ML networks. Apple's kernel
+ * passes pixels and weights through threadgroup memory, slow on V3D. mfcs_conv2d.metal does the same
+ * sums in a shape V3D is good at, several times faster, and links the same functions of Apple's for
+ * reading and writing the arrays. The buffers and parameters are those of Apple's kernel; where they
+ * aren't what the replacement expects, Apple's kernel runs. */
+#define CONV2D_OUT 16         /* output channels per thread (mfcs_conv2d.metal OUT) */
+#define CONV2D_VARIANT 21     /* buffer slots: struct Variant, packed weights, */
+#define CONV2D_PACKED 22
+#define CONV2D_ARRAYS 23      /* and Apple's array and convolution parameters */
+#define CONV2D_PARAMS 29
+
+struct conv2d_array {         /* MPSNDArrayKernelParameters */
+   uint32_t offset[4], sizes[4], strides[4];   /* in elements; channel, x, y, image */
+   uint64_t strides64[4];
+};
+struct conv2d_params {        /* the start of MPSNDArrayConvolution2DParams */
+   uint32_t divide[32];
+   uint32_t input_channels, output_channels, kernel_width, kernel_height, groups, images;
+   uint32_t source[2], destination[2], gradient[2];
+   int32_t offsets[2];
+   uint32_t strides[2], dilations[2];
+};
+_Static_assert(sizeof(struct conv2d_array) == 80 && sizeof(struct conv2d_params) == 200, "MetalPerformanceShaders' layout");
+
+struct conv2d {
+   struct mfcs_pipeline *weights_any, *kernel_any;    /* before the variant's values are put in */
+   struct mfcs_pipeline *weights, *kernel[8];         /* kernel: by read4 | write4 << 1 | axis << 1 */
+   uint32_t buffers;
+   bool half_weights;
+};
+struct conv2d_values {
+   uint32_t variant[12];    /* struct Variant */
+   bool read4, write4;
+   uint32_t result;
+};
+/* packed weights, and the two dispatches that share them */
+static pthread_mutex_t g_packed_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mf_bo *g_packed;
+
+static bool
+packed_reserve(uint64_t size, struct mfcs_buffer *b)
+{
+   if (!g_packed || g_packed->size < size) {
+      pthread_mutex_lock(&g_lock);
+      if (g_packed)
+         mf_bo_destroy(&g_dev, g_packed);
+      g_packed = mf_bo_create_ex(&g_dev, ALIGN_POT((uint32_t)size, 1u << 20), "mfcs_packed", false);
+      pthread_mutex_unlock(&g_lock);
+   }
+   if (!g_packed)
+      return false;
+   *b = (struct mfcs_buffer){ .handle = g_packed->handle, .va = g_packed->offset, .size = (uint32_t)size, .owned_bo = 1 };
+   return true;
+}
+
+static bool
+conv2d_put_values(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct conv2d_values *v = data;
+   if (in->intrinsic != nir_intrinsic_load_ubo || in->def.bit_size != 32 || !nir_src_is_const(in->src[0]) ||
+       !nir_src_is_const(in->src[1]))
+      return false;
+   const uint32_t slot = nir_src_as_uint(in->src[0]), at = nir_src_as_uint(in->src[1]);
+   if (slot != CONV2D_VARIANT && slot != CONV2D_ARRAYS)
+      return false;
+   b->cursor = nir_after_instr(&in->instr);
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   bool any = false;
+   for (unsigned i = 0; i < in->def.num_components; i++) {
+      const uint32_t byte = at + 4 * i, stride = offsetof(struct conv2d_array, strides);
+      const uint32_t array = byte / sizeof(struct conv2d_array);
+      c[i] = NULL;
+      if (slot == CONV2D_VARIANT)
+         c[i] = nir_imm_int(b, v->variant[MIN2(byte / 4, ARRAY_SIZE(v->variant) - 1)]);
+      else if (byte % sizeof(struct conv2d_array) == stride && ((v->read4 && array == 0) || (v->write4 && array == v->result)))
+         c[i] = nir_imm_int(b, 1);   /* conv2d_dispatch checks it */
+      any |= c[i] != NULL;
+      if (!c[i])
+         c[i] = nir_channel(b, &in->def, i);
+   }
+   if (!any)
+      return false;
+   nir_def_rewrite_uses_after(&in->def, nir_vec(b, c, in->def.num_components));
+   return true;
+}
+
+static struct mfcs_pipeline *
+conv2d_variant(const struct mfcs_pipeline *any, struct conv2d_values *v)
+{
+   struct mfcs_pipeline *p = calloc(1, sizeof(*p));
+   if (!p)
+      return NULL;
+   p->tmpl = nir_shader_clone(NULL, any->tmpl);
+   p->info = any->info;
+   snprintf(p->name, sizeof(p->name), "%s", any->name);
+   NIR_PASS(_, p->tmpl, nir_opt_constant_folding);
+   NIR_PASS(_, p->tmpl, nir_shader_intrinsics_pass, conv2d_put_values, nir_metadata_control_flow, v);
+   NIR_PASS(_, p->tmpl, nir_opt_constant_folding);
+   NIR_PASS(_, p->tmpl, nir_opt_dce);
+   NIR_PASS(_, p->tmpl, nir_opt_dead_cf);
+   pthread_mutex_init(&p->compile_lock, NULL);
+   scan_template(p);
+   return p;
+}
+
+/* Every read of the weights is a 16-bit float made 32-bit. */
+static bool
+conv2d_half_weights(nir_shader *s)
+{
+   bool any = false;
+   nir_foreach_function_impl(impl, s)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_ssbo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) != 1)
+               continue;
+            if (in->def.bit_size != 16)
+               return false;
+            nir_foreach_use_including_if(use, &in->def) {
+               if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu ||
+                   nir_instr_as_alu(nir_src_use_instr(use))->op != nir_op_f2f32)
+                  return false;
+            }
+            any = true;
+         }
+   return any;
+}
+
+static void
+conv2d_free(struct conv2d *c)
+{
+   if (!c)
+      return;
+   struct mfcs_pipeline *const all[] = { c->weights_any, c->kernel_any, c->weights };
+   for (unsigned i = 0; i < ARRAY_SIZE(all); i++)
+      if (all[i])
+         pipeline_free(all[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(c->kernel); i++)
+      if (c->kernel[i])
+         pipeline_free(c->kernel[i]);
+   free(c);
+}
+
+/* The number of arrays, with the linked functions named needs in fns; 0: Apple's kernel has to run */
+static uint32_t
+conv_arrays(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count,
+            const char *const *needs, unsigned count, struct mfrp_linked_function *fns)
+{
+   for (unsigned n = 0; n < count; n++) {
+      unsigned i = 0;
+      while (i < linked_count && strcmp(linked[i].name, needs[n]))
+         i++;
+      if (i == linked_count)
+         return 0;
+      fns[n] = linked[i];
+   }
+   /* source, weights, what fused operations read, result: from 0 on, then the parameters */
+   const uint32_t arrays = p->info.buffer_mask & ~(1u << CONV2D_ARRAYS | 1u << CONV2D_PARAMS);
+   const uint32_t buffers = util_bitcount(arrays);
+   if (buffers < 3 || buffers > 8 || arrays != BITFIELD_MASK(buffers) || p->buf_write_mask != 1u << (buffers - 1) ||
+       p->tex_read_mask || p->tex_write_mask || p->tex_query_mask) {
+      logf_("mfcs: %s stays Apple's: buffers 0x%x, written 0x%x", p->name, p->info.buffer_mask, p->buf_write_mask);
+      return 0;
+   }
+   return buffers;
+}
+
+static struct conv2d *
+conv2d_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count)
+{
+   static const char *const needs[] = { "prefixPrimary_f", "prefixPrimary_4xf", "prefixSecondary_f", "postfixPrimary_f",
+                                        "postfixPrimary_4xf" };
+   struct mfrp_linked_function fns[ARRAY_SIZE(needs)];
+   const uint32_t buffers = conv_arrays(p, linked, linked_count, needs, ARRAY_SIZE(needs), fns);
+   if (!buffers)
+      return NULL;
+   struct conv2d *c = calloc(1, sizeof(*c));
+   if (!c)
+      return NULL;
+   c->buffers = buffers;
+   c->half_weights = conv2d_half_weights(p->tmpl);
+   char err[320];
+   c->weights_any = pipeline_create(kMfcsConv2DWeightsAir, sizeof(kMfcsConv2DWeightsAir), MFCS_CONV2D_WEIGHTS_KERNEL, NULL, fns,
+                                    ARRAY_SIZE(fns), false, err, sizeof(err));
+   if (c->weights_any)
+      c->kernel_any = pipeline_create(kMfcsConv2DAir, sizeof(kMfcsConv2DAir), MFCS_CONV2D_KERNEL, NULL, fns, ARRAY_SIZE(fns),
+                                      false, err, sizeof(err));
+   if (!c->kernel_any) {
+      logf_("mfcs: %s stays Apple's: %s", p->name, err);
+      conv2d_free(c);
+      return NULL;
+   }
+   return c;
+}
+
+/* Four values of array i can be read or written at once wherever Apple's functions do that. */
+static bool
+conv2d_by_four(const struct mfcs_bindings *bind, const struct conv2d_array *a, unsigned i)
+{
+   return a[i].strides[0] != 1 ||
+          !(a[i].offset[0] % 4 || a[i].strides[1] % 4 || a[i].strides[2] % 4 || a[i].strides[3] % 4 || bind->buffers[i].offset % 16);
+}
+
+/* The arrays' dimension that holds the channels, which Apple's kernel has in its code. 0: channel, x, y, image,
+ * 2: x, y, channel, image. -1: another order, or the sizes leave it open. */
+static int
+conv2d_axis(const struct conv2d_array *a, const struct conv2d_params *q, unsigned result)
+{
+   bool fits[2];
+   for (unsigned i = 0; i < 2; i++) {
+      const unsigned c = i ? 2 : 0, x = i ? 0 : 1;
+      fits[i] = a[0].sizes[c] == q->input_channels && a[0].sizes[x] == q->source[0] && a[0].sizes[x + 1] == q->source[1] &&
+                a[result].sizes[c] == q->output_channels && a[result].sizes[x] == q->destination[0] &&
+                a[result].sizes[x + 1] == q->destination[1];
+   }
+   const uint32_t *w = a[1].sizes;
+   if (fits[0] == fits[1] || w[0] != q->output_channels || w[1] != q->input_channels || w[2] != q->kernel_width ||
+       w[3] != q->kernel_height)
+      return -1;
+   return fits[0] ? 0 : 2;
+}
+
+/* 1 or 0 as mfcs_dispatch, -1: Apple's kernel has to run */
+static int
+conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3], char *err, size_t err_size)
+{
+   struct conv2d *c = p->conv2d;
+   const struct mfcs_buffer *ab = &bind->buffers[CONV2D_ARRAYS], *pb = &bind->buffers[CONV2D_PARAMS];
+   struct conv2d_params q;
+   struct conv2d_array a[8];
+   if (!ab->bytes || !pb->bytes || ab->bytes_len < c->buffers * sizeof(a[0]) || pb->bytes_len < sizeof(q))
+      return -1;
+   memcpy(&q, pb->bytes, sizeof(q));
+   memcpy(a, ab->bytes, c->buffers * sizeof(a[0]));
+   const uint64_t pixels = (uint64_t)q.destination[0] * q.destination[1], taps = (uint64_t)q.kernel_width * q.kernel_height;
+   const uint32_t blocks = DIV_ROUND_UP(q.output_channels, CONV2D_OUT);
+   const uint64_t weights = taps * q.input_channels * blocks * CONV2D_OUT * (c->half_weights ? 2 : 4);
+   const int axis = conv2d_axis(a, &q, c->buffers - 1);
+   logf_("mfcs: convolution %ux%ux%u, %ux%u taps, groups %u, step %ux%u, to %ux%ux%u, images %u, %s weights, axis %d, groups %ux%ux%u",
+         q.source[0], q.source[1], q.input_channels, q.kernel_width, q.kernel_height, q.groups, q.strides[0], q.strides[1],
+         q.destination[0], q.destination[1], q.output_channels, q.images, c->half_weights ? "half" : "float", axis, tgs[0], tgs[1], tgs[2]);
+   if (axis < 0 || q.groups != 1 || tgs[2] != q.images)
+      return -1;
+   /* The weights are read once more to put them in order. With few pixels that doesn't pay. */
+   if (pixels < 16 || pixels > 65535 * 16 || taps > 65535 || q.input_channels > 65535 || !weights || weights > 256u << 20)
+      return -1;
+
+   struct conv2d_values v = { .variant = { c->buffers, c->half_weights }, .result = c->buffers - 1 };
+   v.read4 = axis == 0 && a[0].strides[0] == 1 && conv2d_by_four(bind, a, 0);
+   v.write4 = axis == 0 && a[v.result].strides[0] == 1 && q.output_channels % 4 == 0;
+   for (unsigned i = 2; i < c->buffers; i++)
+      v.write4 &= conv2d_by_four(bind, a, i);
+   v.variant[2] = v.read4;
+   v.variant[3] = v.write4;
+   v.variant[4] = axis;
+   struct mfcs_bindings b = *bind;
+   int ok = -1;
+   pthread_mutex_lock(&g_packed_lock);
+   struct mfcs_pipeline **kernel = &c->kernel[v.read4 | v.write4 << 1 | axis << 1];
+   if (!c->weights)
+      c->weights = conv2d_variant(c->weights_any, &v);
+   if (!*kernel)
+      *kernel = conv2d_variant(c->kernel_any, &v);
+   if (c->weights && *kernel && packed_reserve(weights, &b.buffers[CONV2D_PACKED])) {
+      const uint32_t simd[3] = { CONV2D_OUT, 1, 1 };
+      const uint32_t pack[3] = { DIV_ROUND_UP(q.input_channels, 2), (uint32_t)taps, blocks };
+      const uint32_t sum[3] = { DIV_ROUND_UP((uint32_t)pixels, 16), blocks, q.images };
+      ok = mfcs_dispatch(c->weights, &b, pack, simd, NULL, err, err_size) &&
+           mfcs_dispatch(*kernel, &b, sum, simd, NULL, err, err_size);
+   }
+   pthread_mutex_unlock(&g_packed_lock);
    return ok;
 }
 
