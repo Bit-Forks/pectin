@@ -221,6 +221,10 @@ static_assert(!sleep::keeps_memory("[pi4]\nSDRAM_BANKLOW=3\n[all]\n"));
 static_assert(sleep::keeps_memory("#SDRAM_BANKLOW=3\n# SDRAM_BANKLOW=3\n"));
 static_assert(sleep::keeps_memory("OLD_SDRAM_BANKLOW=3\nSDRAM_BANKLOW2=3\n"));
 
+// A wake with the screen off and the sleep after it. Losing only the screen is neither.
+using Change = sleep::CapabilityChange;
+static_assert(Change{0, 0, 1, 0, 0, 9}.wakes() && Change{0, 0, 1, 0, 9, 0}.falls_asleep());
+static_assert(!Change{0, 0, 1, 0, 15, 9}.falls_asleep() && !Change{0, 0, 2, 0, 0, 9}.wakes());
 
 static_assert(sleep::sooner(5, 7) == 5 && sleep::sooner(7, 5) == 5);
 static_assert(sleep::sooner(0, 7) == 7 && sleep::sooner(7, 0) == 7 && sleep::sooner(0, 0) == 0); // zero is never

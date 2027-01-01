@@ -42,6 +42,8 @@ Requests that arrive in between wait instead of failing. Active always does its 
 
 For a [scheduled wake](runtime.md#scheduled-wakes), the [clock driver](../drivers/rtc/pmic_clock.hpp) sets the alarm of the DA9091, the only wake source of suspend to RAM besides the power button. The alarm takes the register that otherwise holds the start of the monotonic clock, so the driver keeps the start in memory, and on the startup drive in case the power fails. After waking it puts the start back. The bootloader clears the mark of the alarm, so the driver compares the time to tell a scheduled wake from the button.
 
+After a wake with the screen off, macOS sets the USB devices up again, and some report something then. Such a report doesn't end the next sleep. Only one that arrives while macOS falls asleep does.
+
 RP1 keeps its own clocks and pins, as in Raspberry Pi OS. Its PCIe link, MSI table and Ethernet and USB controllers are set up again.
 
 The NVMe drive gets a normal shutdown notification, and then Pectin turns its slot off through GPIO 28 of RP1, which keeps its pins during the sleep. The power comes back once the PCIe bridge is ready and still holds the drive in reset. This is the order of Raspberry Pi's Linux kernel. A drive that kept its power didn't answer after waking. An SD card that queues commands finishes them and saves its write cache first. It is accepted again only if its ID and size are unchanged. A display shows its picture as soon as its monitor answers. The scaler of the display controller is turned on first, because a write to its list memory while it is off never ends and stops the whole Pi. The HEVC decoder starts again with its open sessions.

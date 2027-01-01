@@ -78,6 +78,14 @@ constexpr uint64_t sooner(uint64_t a, uint64_t b) noexcept { return !a || (b && 
 
 void start() noexcept;
 
+// The start of IOPMSystemCapabilityChangeParameters in IOPM.h
+struct CapabilityChange {
+    uint32_t reference, longest_wait, when, reserved, from, to;
+    static constexpr uint32_t will_change = 1, cpu = 1;
+    constexpr bool falls_asleep() const noexcept { return (when & will_change) && (from & cpu) && !(to & cpu); }
+    constexpr bool wakes() const noexcept { return (when & will_change) && !(from & cpu) && (to & cpu); }
+};
+
 // Whether the next sleep is deep, or the one that just ended was. Settled before macOS turns off the first device.
 bool is_deep() noexcept;
 
