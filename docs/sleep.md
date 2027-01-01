@@ -1,6 +1,6 @@
 # Deep sleep
 
-A sleeping Pi [keeps most of its power](runtime.md#sleep), so that a key press can wake it. In deep sleep little more than the memory stays on, and only the power button and [scheduled wakes](runtime.md#scheduled-wakes) wake the Pi. It works with an NVMe SSD. Starting from a microSD card is untested. It is off until you turn it on.
+A sleeping Pi [keeps most of its power](runtime.md#sleep), so that a key press can wake it. In deep sleep little more than the memory stays on, and only the power button and [scheduled wakes](runtime.md#scheduled-wakes) wake the Pi. It works with an NVMe SSD. Starting from a microSD card is in testing. It is off until you turn it on.
 
 ## Turn it on
 

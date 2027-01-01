@@ -44,7 +44,7 @@ A controller entry confirms availability of the bus. A `PectinRP1Peripheral` ent
 
 ## UART0 for apps
 
-Open `/dev/cu.uart0` in your serial app for outgoing connections. The corresponding terminal device is `/dev/tty.uart0`. Match the settings on both ends. We tested 115200 baud, 8 data bits, no parity and 1 stop bit.
+Open `/dev/cu.uart0` in your serial app for outgoing connections. The corresponding terminal device is `/dev/tty.uart0`. Match the settings on both ends. For example, use 115200 baud, 8 data bits, no parity and 1 stop bit.
 
 If you [route debug output to GPIO14/15](uart.md#use-the-40-pin-header), the console reserves both pins. To use UART0 for apps again, comment out `enable_rp1_uart=1` and `dtparam=uart0_console=on`, enable `dtparam=uart0=on` in your board’s section and restart after unmounting BOOT.
 

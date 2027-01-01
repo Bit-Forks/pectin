@@ -255,7 +255,7 @@ Update the kernel and `PectinMetal.bundle` together, as for every build. The old
 
 The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes them without help from the [EL2 code](../kernel/shim/el2.c). EL2 only configures the interrupt controller and routes peripheral interrupts when a driver registers one.
 
-- **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Without the relay, the Pi 5 and Pi 500+ stayed up with all four cores and the disk busy. The CM5 is untested. A board that loses interrupts has no fallback.
+- **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Without the relay, the Pi units stayed up with all four cores and the disk busy. A board that loses interrupts has no fallback.
 - **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
 
 ### Dispatch queues
@@ -302,7 +302,6 @@ A magic packet wakes a sleeping Pi through its network cable. It follows **Wake 
 
 - **What wakes it.** Only a magic packet with the Pi’s own address. Ordinary traffic, such as an SSH connection, doesn’t. In sleep, the [driver](../drivers/ethernet/wake.hpp) leaves only the receiver of the network chip on, and it writes nothing to memory.
 - **The screen stays off**, as on a Mac. macOS goes back to sleep after a while unless someone uses the Pi. An active SSH session keeps it awake.
-- **Limits.** It works neither over Wi-Fi nor after shutting down. macOS can ask a Bonjour sleep proxy, such as an Apple TV, to send the packet for it. That is untested.
 
 ### Add-on drivers
 
