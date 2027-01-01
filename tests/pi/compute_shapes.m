@@ -2,6 +2,8 @@
 // with grids that cut the last groups (whole groups run without a test against the grid), comparisons joined by && and
 // || (one flag for all of them), loops that end with a break (one jump instead of two), and loops that only some of 16
 // threads run, but all of them in the same way. Some of these start after the last thread left the loop around them.
+// Loops that walk through buffers (four turns at once, and up to four values per read) run with every count from 1 to
+// 17 and at every alignment. One kernel gets the same buffer as its input and its output.
 // Passes on an Apple GPU. No screen required.
 // clang -O2 -fobjc-arc -framework Metal -framework Foundation compute_shapes.m -o compute_shapes
 #import <Foundation/Foundation.h>
@@ -81,6 +83,36 @@ enum { THREADS = 65536, GUARD = 4096 };                   // GUARD: words behind
         if (limit[0] == 1) s = r * 3; else s = r + 1; \
     }
 
+// These walk through x and w. n turns or less, g is the thread. x starts at any multiple of four bytes.
+#define WALK \
+    s = g; for (uint k = 0; k < n; k++) { s = s * 3 + x[g * stride + k] * w[k + from]; t = k ^ s; }
+#define WALK_UNEVEN \
+    t = 7; \
+    if (g > 900) { s = 1; t = 2; } \
+    else for (uint k = from; k < (g * 7) % 13; k++) { t = s; s = s * 5 + x[g + k] + w[k * 2 + 1]; }
+#define WALK_NESTED \
+    for (uint j = 0; j < n; j++) { \
+        uint r = j; \
+        for (uint k = 0; k < 32; k++) r = r * 3 + x[g + k] * w[j * 4 + k]; \
+        for (uint k = 0; k < 7; k++) r ^= x[g + k + j] << k; \
+        s += r; \
+    } \
+    t = ~s;
+#define WALK_STORES \
+    for (uint k = 0; k < n; k++) { s += x[g * 32 + k] * w[k]; x[g * 32 + k + 1] = s; } \
+    t = x[g * 32 + n];
+#define WALK_WINDOW \
+    const int m = n / 2; \
+    for (int j = -m; j <= m; j++) \
+        for (int i = -m; i <= m; i++) { \
+            s = s * 3 + x[(int)g + 300 + j * (int)stride + i] * w[(j + m) * (2 * m + 1) + i + m]; \
+            t = max(t, (uint)i * s); \
+        }
+#define WALK_FIXED \
+    for (uint k = 0; k < 9; k++) s = s * 3 + x[g * 9 + k]; \
+    for (uint k = 0; k < 8; k++) s = s * 5 + x[k + 7]; \
+    for (uint k = 0; k < 40; k++) t = t * 3 + x[g * 4 + k];
+
 #define TEXT2(...) #__VA_ARGS__
 #define TEXT(...) TEXT2(__VA_ARGS__)
 static NSString *const kSource =
@@ -91,6 +123,16 @@ static NSString *const kSource =
      " const int4 i = ints[at]; const uint4 u = uint4(i); const float4 f = floats[at]; uint r = 0, s = 0;\\\n"
      " __VA_ARGS__ out[at] = uint2(r, s); }\n"
      "BODY(comparisons, " TEXT(COMPARISONS) ")\nBODY(loops, " TEXT(LOOPS) ")\nBODY(early_return, " TEXT(EARLY_RETURN) ")\n"
+     "#define WALKS(name, access, ...) kernel void name(device uint *out [[buffer(0)]], constant int *limit [[buffer(1)]],\\\n"
+     " access uint *x [[buffer(2)]], device const uint *w [[buffer(3)]], uint g [[thread_position_in_grid]]) {\\\n"
+     " const uint n = limit[0], stride = limit[1], from = limit[2]; uint s = 0, t = 0;\\\n"
+     " __VA_ARGS__ out[g * 2] = s; out[g * 2 + 1] = t; }\n"
+     "WALKS(walk, device const, " TEXT(WALK) ")\nWALKS(walk_uneven, device const, " TEXT(WALK_UNEVEN) ")\n"
+     "WALKS(walk_nested, device const, " TEXT(WALK_NESTED) ")\nWALKS(walk_stores, device, " TEXT(WALK_STORES) ")\n"
+     "WALKS(walk_window, device const, " TEXT(WALK_WINDOW) ")\nWALKS(walk_fixed, device const, " TEXT(WALK_FIXED) ")\n"
+     "kernel void swap_pairs(device uint *out [[buffer(0)]], device const uint *in [[buffer(2)]],"
+     " uint g [[thread_position_in_grid]]) {"
+     " const uint a = in[g * 2], b = in[g * 2 + 1]; out[g * 2] = b; out[g * 2 + 1] = a; }\n"
      // adds 1 to the thread's own word, and more if its positions don't agree
      "kernel void grid(device atomic_uint *out [[buffer(0)]], constant uint3 *sizes [[buffer(1)]],"
      " uint3 at [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]],"
@@ -101,18 +143,25 @@ static NSString *const kSource =
 
 static id<MTLCommandQueue> gQueue;
 static id<MTLLibrary> gLibrary;
+static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *gPipelines;
+static int gCases;
 
-static bool dispatch(NSString *name, NSArray<id<MTLBuffer>> *buffers, const void *bytes, MTLSize grid, MTLSize group) {
+// offset: where the kernel's result and its first input start in their buffers
+static bool dispatch_at(NSString *name, NSArray<id<MTLBuffer>> *buffers, const NSUInteger offset[2], const void *bytes,
+                        MTLSize grid, MTLSize group) {
     NSError *error = nil;
-    id<MTLComputePipelineState> pipeline =
-        [gQueue.device newComputePipelineStateWithFunction:[gLibrary newFunctionWithName:name] error:&error];
+    id<MTLComputePipelineState> pipeline = gPipelines[name];
+    if (!pipeline)
+        gPipelines[name] = pipeline =
+            [gQueue.device newComputePipelineStateWithFunction:[gLibrary newFunctionWithName:name] error:&error];
+    gCases++;
     id<MTLCommandBuffer> commands = [gQueue commandBuffer];
     if (pipeline) {
         id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
         [encoder setBytes:bytes length:32 atIndex:1];
         for (NSUInteger i = 0; i < buffers.count; i++)
-            [encoder setBuffer:buffers[i] offset:0 atIndex:i ? i + 1 : 0];
+            [encoder setBuffer:buffers[i] offset:i < 2 ? offset[i] : 0 atIndex:i ? i + 1 : 0];
         [encoder dispatchThreads:grid threadsPerThreadgroup:group];
         [encoder endEncoding];
         [commands commit];
@@ -122,6 +171,10 @@ static bool dispatch(NSString *name, NSArray<id<MTLBuffer>> *buffers, const void
     if (error)
         printf("%s: %s\n", name.UTF8String, error.description.UTF8String);
     return !error;
+}
+
+static bool dispatch(NSString *name, NSArray<id<MTLBuffer>> *buffers, const void *bytes, MTLSize grid, MTLSize group) {
+    return dispatch_at(name, buffers, (const NSUInteger[2]){0, 0}, bytes, grid, group);
 }
 
 static int grids(void) {
@@ -187,6 +240,69 @@ static int bodies(void) {
     return failed;
 }
 
+static uint max(uint a, uint b) { return a > b ? a : b; }
+
+static void walk_on_cpu(int body, uint *x, const uint *w, const int *limit, uint g, uint *out) {
+    const uint n = limit[0], stride = limit[1], from = limit[2];
+    uint s = 0, t = 0;
+    switch (body) {
+    case 0: { WALK break; }
+    case 1: { WALK_UNEVEN break; }
+    case 2: { WALK_NESTED break; }
+    case 3: { WALK_STORES break; }
+    case 4: { WALK_WINDOW break; }
+    default: { WALK_FIXED break; }
+    }
+    out[0] = s, out[1] = t;
+}
+
+static int walks(void) {
+    static NSString *const kNames[] = {@"walk", @"walk_uneven", @"walk_nested", @"walk_stores", @"walk_window", @"walk_fixed"};
+    enum { COUNT = 1000, VALUES = 40000 };
+    id<MTLBuffer> w = [gQueue.device newBufferWithLength:4096 options:0];
+    uint *weights = w.contents, *copy = malloc(VALUES * 4);
+    for (uint i = 0; i < 1024; i++)
+        weights[i] = (i * 40503u) ^ 5;
+    int failed = 0;
+    for (int body = 0; body < 6; body++)
+        for (int n = 1; n <= (body == 5 ? 2 : 17); n++)
+            for (int v = 0; v < 4; v++)
+                @autoreleasepool {
+                    const int limit[8] = {n, (const int[]){1, 4, 7, 32}[v], body == 1 ? n % 3 : v};
+                    const NSUInteger offset[2] = {n % 2 * 4, v * 4};
+                    id<MTLBuffer> x = [gQueue.device newBufferWithLength:VALUES * 4 options:0];
+                    id<MTLBuffer> out = [gQueue.device newBufferWithLength:COUNT * 8 + 4 options:0];
+                    uint *values = x.contents;
+                    for (uint i = 0; i < VALUES; i++)
+                        values[i] = copy[i] = i * 2654435761u >> 3;
+                    int wrong = !dispatch_at(kNames[body], @[ out, x, w ], offset, limit, MTLSizeMake(COUNT, 1, 1),
+                                             MTLSizeMake(64, 1, 1));
+                    for (uint g = 0; g < COUNT; g++) {
+                        uint want[2];
+                        walk_on_cpu(body, copy + v, weights, limit, g, want);
+                        wrong += memcmp(want, (const uint *)out.contents + n % 2 + 2 * g, sizeof(want)) != 0;
+                    }
+                    if (wrong)
+                        printf("FAIL %s, %d turns, start %d: %d of %d wrong\n", kNames[body].UTF8String, n, v, wrong, COUNT);
+                    failed += wrong != 0;
+                }
+    free(copy);
+    return failed;
+}
+
+static int in_place(void) {
+    id<MTLBuffer> both = [gQueue.device newBufferWithLength:THREADS * 8 options:0];
+    uint *value = both.contents;
+    for (uint i = 0; i < THREADS * 2; i++)
+        value[i] = i;
+    int wrong = !dispatch(@"swap_pairs", @[ both, both ], (const int[8]){0}, MTLSizeMake(THREADS, 1, 1), MTLSizeMake(64, 1, 1));
+    for (uint i = 0; i < THREADS * 2; i++)
+        wrong += value[i] != (i ^ 1);
+    if (wrong)
+        printf("FAIL swap_pairs: %d wrong\n", wrong);
+    return wrong != 0;
+}
+
 int main(void) {
     @autoreleasepool {
         NSError *error = nil;
@@ -198,8 +314,9 @@ int main(void) {
             printf("%s\n", error.description.UTF8String);
             return 1;
         }
-        const int failed = grids() + bodies();
-        printf("%s: %d of 106 cases wrong\n", failed ? "FAIL" : "PASS", failed);
+        gPipelines = [NSMutableDictionary dictionary];
+        const int failed = grids() + bodies() + walks() + in_place();
+        printf("%s: %d of %d cases wrong\n", failed ? "FAIL" : "PASS", failed, gCases);
         return failed != 0;
     }
 }
