@@ -323,8 +323,17 @@ unroll_loop(nir_loop *loop)
         } else {
                 nir_def *start[UNROLL_MOST_VALUES], *none[UNROLL_MOST_VALUES];
                 memcpy(start, value, sizeof(start));
+                /* Most of what is used after the loop goes round in it too, and doesn't need registers of its own */
+                int same[UNROLL_MOST_VALUES];
+                for (unsigned i = 0; i < u.exits; i++) {
+                        same[i] = -1;
+                        for (unsigned k = 0; k < u.phis; k++) {
+                                if (u.last[i] == u.next[k])
+                                        same[i] = k;
+                        }
+                }
                 for (unsigned i = 0; i < u.exits; i++)
-                        none[i] = nir_undef(&b, u.last[i]->num_components, u.last[i]->bit_size);
+                        none[i] = same[i] >= 0 ? NULL : nir_undef(&b, u.last[i]->num_components, u.last[i]->bit_size);
                 nir_def *limit = unroll_limit(&u);
                 nir_push_if(&b, nir_inot(&b, unroll_ends(&u, start[u.counter], UNROLL_TURNS, limit)));
                 unrolled_loop(&u, UNROLL_TURNS, limit, value, last);
@@ -334,13 +343,16 @@ unroll_loop(nir_loop *loop)
                 rest = nir_if_phi(&b, rest, nir_imm_true(&b));
                 for (unsigned i = 0; i < u.phis; i++)
                         value[i] = nir_if_phi(&b, value[i], start[i]);
-                for (unsigned i = 0; i < u.exits; i++)
-                        none[i] = nir_if_phi(&b, last[i], none[i]);
+                for (unsigned i = 0; i < u.exits; i++) {
+                        if (same[i] < 0)
+                                none[i] = nir_if_phi(&b, last[i], none[i]);
+                }
+                memcpy(start, value, sizeof(start));
                 nir_push_if(&b, rest);
                 unrolled_loop(&u, 1, NULL, value, last);
                 nir_pop_if(&b, NULL);
                 for (unsigned i = 0; i < u.exits; i++)
-                        last[i] = nir_if_phi(&b, last[i], none[i]);
+                        last[i] = nir_if_phi(&b, last[i], same[i] >= 0 ? start[same[i]] : none[i]);
         }
         for (unsigned i = 0; i < u.exits; i++) {
                 nir_def_rewrite_uses(&u.exit[i]->def, last[i]);
