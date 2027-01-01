@@ -36,7 +36,9 @@ One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh 
 | 11 min | Name and password screen |
 | 13 min | Desktop |
 
-This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault. It did not test Apple Account sign-in or disk encryption.
+Leave FileVault off and don’t install macOS updates, because the Pi may not start afterwards. See [what doesn’t work](../../README.md#what-doesnt-work).
+
+This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault.
 
 ## Faster memory
 

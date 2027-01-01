@@ -84,6 +84,12 @@ The fan follows the [firmware fan curve](cooling.md) and reports its speed on th
 - [Power readings](cooling.md#power-readings) don’t show what the whole board or the CPU uses.
 - GPU renderer and tiler percentages overlap, so don’t add them up.
 
+## Updates, encryption and accounts
+
+- **macOS updates** aren’t supported. Each Pectin kernel fits one macOS release, so the Pi may not start after an update.
+- **FileVault** doesn’t work. With it turned on, the Pi keeps restarting. It also encrypts the System volume, and nothing on the Pi can unlock that at startup.
+- **Apple Account.** iCloud, the App Store and other services that need one don’t work.
+
 ## Results from earlier builds
 
 A superscript ¹ in the [README](../README.md) refers to the results below.

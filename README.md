@@ -133,6 +133,9 @@ System Information on a Pi 5 with 8 GB:
 
 ## What doesn’t work
 
+- macOS updates. Each Pectin kernel fits one macOS release, so the Pi may not start after an update.
+- FileVault. Leave it off, or the Pi won’t start again.
+- iCloud, the App Store and other services that need an Apple Account.
 - Apple Pay, FairPlay-protected media and other features that need Apple’s [Secure Enclave](docs/keystore.md#security-model-and-tradeoffs)
 - The Neural Engine, which the Pi doesn’t have
 
