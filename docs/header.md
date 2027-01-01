@@ -50,7 +50,7 @@ If you [route debug output to GPIO14/15](uart.md#use-the-40-pin-header), the con
 
 ## Sound
 
-Sound cards on the I²S pins become ordinary sound devices of macOS, in stereo. Playing and recording work at 48 kHz. **Real sound cards, amplifiers, microphones and the other sample rates are untested.** Add the line of your card to `BOOT/config.txt`, as on Raspberry Pi OS, and restart:
+Sound cards on the I²S pins become ordinary sound devices of macOS, in stereo. Playing and recording work at 48 kHz. **Real sound cards, amplifiers, microphones and the other sample rates are in testing.** Add the line of your card to `BOOT/config.txt`, as on Raspberry Pi OS, and restart:
 
 | Line in `config.txt` | For | Sample rates in kHz |
 | --- | --- | --- |
@@ -58,6 +58,8 @@ Sound cards on the I²S pins become ordinary sound devices of macOS, in stereo. 
 | `dtoverlay=i2s-dac` | Boards with a PCM1794A | 44.1, 48, 88.2, 96, 176.4, 192 |
 | `dtoverlay=max98357a` | MAX98357A amplifier. GPIO4 switches it. For another pin add `,sdmode-pin=` with its number, or `,no-sdmode` if none is connected. | 44.1, 48, 88.2, 96 |
 | `dtoverlay=googlevoicehat-soundcard` | Google voiceHAT, with microphones as an input. GPIO16 switches the amplifier. | 48 |
+
+New installations already have these overlays. When you update an older one, copy them from the [new build](runtime.md#build-and-verify) to `BOOT/overlays/`.
 
 The card has GPIO18 to 21 and the pin of its amplifier from startup on. If another interface in `config.txt` uses one of them, the card is left out, and `ConflictGPIO` shows the pin.
 
