@@ -2109,11 +2109,14 @@ mf_compute_compile(struct mf_device *dev, struct nir_shader *cs, uint32_t tex_32
    if (cs->info.shared_size > 0 && !cs->info.workgroup_size_variable &&
        cs->info.workgroup_size[0] * cs->info.workgroup_size[1] * cs->info.workgroup_size[2] > 0) {
       /* Zero-initialize each workgroup's shared-memory slice on the GPU at shader
-       * entry (16-byte vectorized stores + workgroup barrier) so csd_shared_bo
-       * can stay unmapped (need_map=false, zero CPU memset/civac) and be capped
-       * to V3D's wg_in_mem slot count with zero cross-workgroup stale data. */
+       * entry (8-byte stores + workgroup barrier) so csd_shared_bo can stay
+       * unmapped (need_map=false, zero CPU memset/civac) and be capped to
+       * V3D's wg_in_mem slot count with zero cross-workgroup stale data.
+       * Not 16 bytes at a time: with the address that is five entries in the
+       * TMU's FIFO. It has 16, and four threads share it, so Mesa would run
+       * every kernel with shared memory on two threads. */
       cs->info.shared_size = (cs->info.shared_size + 15u) & ~15u;
-      NIR_PASS(_, cs, nir_zero_initialize_shared_memory, cs->info.shared_size, 16u);
+      NIR_PASS(_, cs, nir_zero_initialize_shared_memory, cs->info.shared_size, 8u);
    }
    const struct nir_lower_compute_system_values_options cs_opts = {
       /* add_group_base() below adds it, for the group's and the thread's position */
