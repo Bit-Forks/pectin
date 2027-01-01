@@ -1753,7 +1753,8 @@ IOSurface *codec_surface(uint32_t id, task_t task) noexcept {
     return surface;
 }
 
-bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept {
+bool cache_sync_bo(uint32_t handle, uintptr_t owner, uint32_t part, uint32_t parts, uint64_t &bytes) noexcept {
+    bytes = 0u;
     if (!g.online) return false;
     kpi_IOLockLock(g.lock);
     BoEntry *bo = owned_bo_locked(handle, owner);
@@ -1762,15 +1763,19 @@ bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept {
         kpi_IOLockUnlock(g.lock);
         return false;
     }
+    const ByteRange range = buffer_part(bo->size_bytes, part, parts);
+    const size_t size_bytes = range.to - range.from;
     if (g.d4_opt_enabled && !bo->cpu_mapped) {
         g.d4_skipped_syncs++;
-        g.d4_skipped_bytes += bo->size_bytes;
+        g.d4_skipped_bytes += size_bytes;
         kpi_IOLockUnlock(g.lock);
         return true;
     }
-    void *const kvaddr = bo->kvaddr;
-    const size_t size_bytes = bo->size_bytes;
-    if (bo->use.pin()) {
+    bytes = bo->size_bytes;
+    void *const kvaddr = reinterpret_cast<uint8_t *>(bo->kvaddr) + range.from;
+    if (!size_bytes) {
+        kpi_IOLockUnlock(g.lock);
+    } else if (bo->use.pin()) {
         kpi_IOLockUnlock(g.lock);
         cpu_cache_clean_inv(kvaddr, size_bytes);
         kpi_IOLockLock(g.lock);

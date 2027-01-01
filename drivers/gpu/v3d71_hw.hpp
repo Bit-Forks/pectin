@@ -77,7 +77,8 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
 bool destroy_bo(uint32_t handle, uintptr_t owner) noexcept;
 uint32_t release_owner(uintptr_t owner) noexcept;
 IOMemoryDescriptor *retain_bo_memory(uint32_t handle, uintptr_t owner) noexcept;
-bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept;
+/* Cleans one of 'parts' parts of a buffer. bytes: the size of the whole buffer, 0 if nothing had to be cleaned */
+bool cache_sync_bo(uint32_t handle, uintptr_t owner, uint32_t part, uint32_t parts, uint64_t &bytes) noexcept;
 /* A buffer held for the HEVC decoder. It can be in one decoder session only and cannot be
  * freed until codec_unpin. With abandon it stays allocated until reboot, owned by nobody. */
 struct CodecPin {

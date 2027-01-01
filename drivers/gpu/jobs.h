@@ -46,6 +46,10 @@ enum PectinDisplayMemory {
     PECTIN_FB_SECOND_BACK = 0xFB03,
 };
 
+// SYNC_BUFFER takes a handle, and optionally a part and the number of parts, so that several threads can clean a large
+// buffer together. It returns the buffer's size, or 0 if the CPU never mapped it and nothing had to be cleaned.
+enum { PECTIN_SYNC_PARTS = 64 };
+
 // Optional third WAIT_SEQNO input. Only the submitting client can cancel
 // its own pending job. Active jobs must finish before scratch is reusable.
 enum { PECTIN_WAIT_RELEASE = 1 };
