@@ -21,6 +21,8 @@
 #include "mfcs_conv2d_air.h"
 #include "mfcs_conv2d_weights_air.h"
 #include "mfcs_depthwise_air.h"
+#include "mfcs_matmul_air.h"
+#include "mfcs_matmul_pack_air.h"
 #include "mfv3d.h"
 #include "mfv3d_iokit.h"
 
@@ -384,6 +386,7 @@ struct mfcs_pipeline {
    struct mfcs_pipeline *share_next;
    struct conv2d *conv2d;          /* MetalPerformanceShaders' convolution: what runs in its place */
    struct depthwise *depthwise;    /* and its depthwise convolution */
+   bool matmul;                    /* its matrix product (matmul_dispatch) */
 };
 
 static bool
@@ -676,6 +679,10 @@ pipeline_free(struct mfcs_pipeline *p)
    free(p);
 }
 
+static bool is_matmul(const struct mfcs_pipeline *p);
+static int matmul_dispatch(const struct mfcs_bindings *bind, const uint32_t tgs[3], const uint32_t tpg[3], const uint32_t *grid,
+                           char *err, size_t err_size);
+
 /* Shared pipelines, the last one used first, with at most CS_KEEP that nobody uses. Never held with g_lock. */
 #define CS_KEEP 16
 static pthread_mutex_t g_cs_share_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -738,6 +745,7 @@ mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, 
    struct mfcs_pipeline *made = pipeline_create(bitcode, size, name, NULL, NULL, 0, opencl, err, err_size);
    if (!made)
       return NULL;
+   made->matmul = !opencl && is_matmul(made);
    /* another thread may have made the same one meanwhile */
    pthread_mutex_lock(&g_cs_share_lock);
    p = cs_share_take_locked(digest);
@@ -4911,6 +4919,11 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       if (ran >= 0)
          return ran;
    }
+   if (p->matmul) {
+      const int ran = matmul_dispatch(bind, tgs, tpg, grid, err, err_size);
+      if (ran >= 0)
+         return ran;
+   }
    struct variant_key key;
    memset(&key, 0, sizeof(key));
    if (!choose_local(p, tpg, key.local, &key.coarsened)) {
@@ -5679,6 +5692,59 @@ depthwise_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bi
    struct mfcs_pipeline *const made = i < ARRAY_SIZE(c->made) ? c->made[i] : NULL;
    pthread_mutex_unlock(&g_packed_lock);
    return made ? mfcs_dispatch(made, bind, groups, simd, NULL, err, err_size) : -1;
+}
+
+/* ---- and its matrix product, MatrixMultiplyNN ---------------------------- */
+struct matmul_params {        /* MPSMatrixMulParameters */
+   uint32_t columns, rows, sum, stride_a, stride_b, stride_c, stride_d;
+   float alpha, beta;
+};
+#define MATMUL_PARAMS 4
+#define MATMUL_PACKED 5
+static struct mfcs_pipeline *g_matmul, *g_matmul_pack;
+
+static bool
+is_matmul(const struct mfcs_pipeline *p)
+{
+   return !strcmp(p->name, "MatrixMultiplyNN") && p->info.buffer_mask == 0x1f && p->buf_write_mask == 1u << 3 &&
+          p->info.buffer_size[MATMUL_PARAMS] == sizeof(struct matmul_params) && !p->tex_read_mask && !p->tex_write_mask;
+}
+
+/* as conv2d_dispatch */
+static int
+matmul_dispatch(const struct mfcs_bindings *bind, const uint32_t tgs[3], const uint32_t tpg[3], const uint32_t *grid, char *err,
+                size_t err_size)
+{
+   const struct mfcs_buffer *pb = &bind->buffers[MATMUL_PARAMS];
+   struct matmul_params q;
+   if (!pb->bytes || pb->bytes_len < sizeof(q))
+      return -1;
+   memcpy(&q, pb->bytes, sizeof(q));
+   logf_("mfcs: matrix product %u x %u x %u, strides %u %u %u %u, alpha %g beta %g, groups %ux%u", q.rows, q.sum, q.columns,
+         q.stride_a, q.stride_b, q.stride_c, q.stride_d, q.alpha, q.beta, tgs[0], tgs[1]);
+   /* all of the result: Apple's threads each do 4 columns of 8 rows */
+   const uint32_t tx = grid ? grid[0] : tgs[0] * tpg[0], ty = grid ? grid[1] : tgs[1] * tpg[1];
+   if (tx < DIV_ROUND_UP(q.columns, 4) || ty < DIV_ROUND_UP(q.rows, 8) || (q.stride_a | q.stride_b | q.stride_c | q.stride_d) % 4)
+      return -1;
+   const uint32_t blocks = DIV_ROUND_UP(q.columns, 16);
+   const uint64_t packed = (uint64_t)blocks * 64 * q.sum;
+   if (q.rows < 8 || q.rows > 65535 * 16 || q.sum > 65535 || !packed || packed > 256u << 20)
+      return -1;
+   struct mfcs_bindings b = *bind;
+   int ok = -1;
+   pthread_mutex_lock(&g_packed_lock);
+   if (!g_matmul_pack)
+      g_matmul_pack = mfcs_pipeline_create(kMfcsMatmulPackAir, sizeof(kMfcsMatmulPackAir), MFCS_MATMUL_PACK_KERNEL, NULL, err, err_size);
+   if (g_matmul_pack && !g_matmul)
+      g_matmul = mfcs_pipeline_create(kMfcsMatmulAir, sizeof(kMfcsMatmulAir), MFCS_MATMUL_KERNEL, NULL, err, err_size);
+   if (g_matmul && packed_reserve(packed, &b.buffers[MATMUL_PACKED])) {
+      const uint32_t simd[3] = { 16, 1, 1 };
+      const uint32_t pack[3] = { DIV_ROUND_UP(q.sum, 4), blocks, 1 }, product[3] = { DIV_ROUND_UP(q.rows, 16), blocks, 1 };
+      ok = mfcs_dispatch(g_matmul_pack, &b, pack, simd, NULL, err, err_size) &&
+           mfcs_dispatch(g_matmul, &b, product, simd, NULL, err, err_size);
+   }
+   pthread_mutex_unlock(&g_packed_lock);
+   return ok;
 }
 
 /* ======================================================================== *
