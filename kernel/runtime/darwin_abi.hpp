@@ -323,6 +323,9 @@ void kpi_sysctl_register_oid(pectin::SysctlOid *oid);
 void kpi_sysctl_unregister_oid(pectin::SysctlOid *oid);
 int kpi_sysctl_handle_quad(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
 int kpi_sysctl_handle_opaque(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+int kpi_sysctl_handle_string(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+// Apple's handler of hw.model and other hw values. It has no symbol, so kernel/interfaces/build.py names it.
+int kpi_sysctl_hw_generic(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
 extern char kpi_sysctl__kern_children[];
 /* Apple's PL031 clock driver: kern.monotonicclock and kern.monotonicclock_usecs. */
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock;

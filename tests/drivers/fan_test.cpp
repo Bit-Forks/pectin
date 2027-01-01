@@ -48,14 +48,17 @@ static void directory() {
     const auto *modes = find_key_by_code(fourcc('z','E','T','M'),false,ft);
     assert(modes && modes->data_type == 0x6865785f /* hex_, as on a Mac */ && modes->data_size == 120);
     assert(attributes(modes->kind,ft) == 0x40);
-    // As thermalmonitord of 26B131 writes it: 29 entries, High Power in the 28th.
+    // As thermalmonitord of 26B131 writes it: 29 entries, Low Power in the 19th, High Power in the 28th.
     uint8_t written[120] = {29,1,7,0};
-    bool on = true;
-    assert(high_power(written,on) && !on);
+    EnergyMode energy{true,true};
+    assert(energy_mode(written,energy) && !energy.low && !energy.high);
     written[114] = 0x80, written[115] = 0x3f;
-    assert(high_power(written,on) && on);
+    assert(energy_mode(written,energy) && !energy.low && energy.high);
+    written[114] = written[115] = 0;
+    written[78] = 0x80, written[79] = 0x3f;
+    assert(energy_mode(written,energy) && energy.low && !energy.high);
     written[0] = 27;
-    assert(!high_power(written,on));
+    assert(!energy_mode(written,energy));
     const uint8_t rpm[] = {0,0xd0,0x10,0x45}, nan[] = {0,0,0xc0,0x7f}, neg[] = {0,0,0x80,0xbf}, off[] = {0,0,0,0};
     assert(target_rpm(rpm) == 2317 && target_rpm(off) == 0);
     assert(target_rpm(nan) == UINT32_MAX && target_rpm(neg) == UINT32_MAX);

@@ -127,11 +127,18 @@ inline uint32_t target_rpm(const uint8_t *bytes) noexcept {
 
 // thermalmonitord hands the energy mode on in zETM: the number of entries, a counter, and one
 // little-endian float per entry, which is 1 for a mode that is on. The other entries aren't used here.
-inline bool high_power(const uint8_t *modes, bool &on) noexcept {
-    constexpr unsigned kHighPower = 27;
+struct EnergyMode {
+    bool low, high;
+};
+
+inline bool energy_mode(const uint8_t *modes, EnergyMode &mode) noexcept {
+    constexpr unsigned kLowPower = 18, kHighPower = 27;
     if (modes[0] <= kHighPower) return false;
-    const auto *value = modes + 4 + 4*kHighPower;
-    on = !value[0] && !value[1] && value[2] == 0x80 && value[3] == 0x3f;
+    const auto on = [modes](unsigned entry) {
+        const auto *value = modes + 4 + 4*entry;
+        return !value[0] && !value[1] && value[2] == 0x80 && value[3] == 0x3f;
+    };
+    mode = {on(kLowPower), on(kHighPower)};
     return true;
 }
 

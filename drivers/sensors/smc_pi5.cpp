@@ -353,10 +353,11 @@ IOReturn uc_externalMethod(void *, uint32_t selector, IOExternalMethodArguments 
                     out.result = kSmcResultWrongSize;
                     break;
                 }
-                bool on;
-                if (!high_power(static_cast<const uint8_t *>(args->structureInput) + kData, on))
+                EnergyMode energy;
+                if (!energy_mode(static_cast<const uint8_t *>(args->structureInput) + kData, energy))
                     return kIOReturnBadArgument;
-                fan::set_high_power(on);
+                mbox::set_low_power(energy.low);
+                fan::set_high_power(energy.high);
                 out.key = in.key;
                 break;
             }

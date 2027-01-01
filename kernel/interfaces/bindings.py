@@ -21,6 +21,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_sysctl_register_oid", "_sysctl_register_oid"),
     ("kpi_sysctl_handle_quad", "_sysctl_handle_quad"),
     ("kpi_sysctl_handle_opaque", "_sysctl_handle_opaque"),
+    ("kpi_sysctl_handle_string", "_sysctl_handle_string"),
     ("kpi_sysctl_unregister_oid", "_sysctl_unregister_oid"),
     ("kpi_mach_absolute_time", "_mach_absolute_time"),
     ("kpi_sysctl__kern_children", "_sysctl__kern_children"),

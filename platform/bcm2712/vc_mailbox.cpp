@@ -2039,6 +2039,20 @@ void set_asleep(bool asleep) noexcept {
     kpi_IOLockUnlock(g.lock);
 }
 
+// While the governor owns the ARM clock, it follows the new ceiling with its next sample.
+void set_low_power(bool on) noexcept {
+    if (!g.ready) return;
+    kpi_IOLockLock(g.lock);
+    if (g.clocks.low_power != on) {
+        g.clocks.low_power = on;
+        const Rates cap = g.clocks.limits(clock_limited());
+        apply_locked(true, true, false);
+        klog("[pectin:clock] Low Power %s: ARM/V3D limits %u/%u MHz\n", on ? "on" : "off",
+             cap.arm / 1000000u, cap.v3d / 1000000u);
+    }
+    kpi_IOLockUnlock(g.lock);
+}
+
 void cpu_dvfs_status(CpuDvfsStatus &out) noexcept {
     out.governed = __atomic_load_n(&g.arm_governed, __ATOMIC_ACQUIRE);
     out.cur_hz = __atomic_load_n(&gd.cur_hz, __ATOMIC_ACQUIRE);
