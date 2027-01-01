@@ -10,7 +10,8 @@
 struct unroll {
         nir_builder *b;
         nir_block *body;
-        nir_scalar end;                 /* the counter's value after the last turn */
+        nir_scalar end;                 /* the counter's value after the last turn, */
+        bool end_is_last;               /* or in it */
         unsigned counter;               /* index into phi[] */
         unsigned phis, exits;
         nir_phi_instr *phi[UNROLL_MOST_VALUES];
@@ -24,8 +25,19 @@ static int64_t
 unroll_stride(const struct unroll *u, nir_scalar s, unsigned depth)
 {
         s = nir_scalar_chase_movs(s);
-        if (s.def == &u->phi[u->counter]->def)
-                return 1;
+        for (unsigned i = 0; i < u->phis; i++) {
+                if (s.def != &u->phi[i]->def)
+                        continue;
+                const nir_scalar next = nir_get_scalar(u->next[i], s.comp);
+                if (!nir_scalar_is_alu(next) || nir_scalar_alu_op(next) != nir_op_iadd)
+                        return -1;
+                for (unsigned k = 0; k < 2; k++) {
+                        const nir_scalar from = nir_scalar_chase_alu_src(next, k), by = nir_scalar_chase_alu_src(next, 1 - k);
+                        if (from.def == s.def && from.comp == s.comp && nir_scalar_is_const(by) && nir_scalar_as_int(by) >= 0)
+                                return nir_scalar_as_uint(by);
+                }
+                return -1;
+        }
         if (nir_def_block(s.def) != u->body)
                 return 0;
         if (!nir_scalar_is_alu(s) || depth > 8)
@@ -139,16 +151,19 @@ unroll_match(struct unroll *u, nir_loop *loop)
         for (unsigned side = 0; side < 2; side++) {
                 const nir_scalar at = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, side));
                 u->end = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1 - side));
-                if (at.def->bit_size != 32 || nir_def_block(u->end.def) == body || !nir_scalar_is_alu(at) ||
-                    nir_scalar_alu_op(at) != nir_op_iadd)
+                if (at.def->bit_size != 32 || at.def->num_components != 1 || nir_def_block(u->end.def) == body)
                         continue;
                 for (u->counter = 0; u->counter < u->phis; u->counter++) {
-                        if (u->next[u->counter] != at.def || at.def->num_components != 1)
+                        nir_def *now = &u->phi[u->counter]->def;
+                        u->end_is_last = at.def == now;
+                        if (at.def != now && at.def != u->next[u->counter])
+                                continue;
+                        const nir_scalar next = nir_get_scalar(u->next[u->counter], 0);
+                        if (!nir_scalar_is_alu(next) || nir_scalar_alu_op(next) != nir_op_iadd)
                                 continue;
                         for (unsigned i = 0; i < 2; i++) {
-                                const nir_scalar from = nir_scalar_chase_alu_src(at, i), by = nir_scalar_chase_alu_src(at, 1 - i);
-                                if (from.def == &u->phi[u->counter]->def && nir_scalar_is_const(by) &&
-                                    nir_scalar_as_uint(by) == 1)
+                                const nir_scalar from = nir_scalar_chase_alu_src(next, i), by = nir_scalar_chase_alu_src(next, 1 - i);
+                                if (from.def == now && nir_scalar_is_const(by) && nir_scalar_as_uint(by) == 1)
                                         goto counts;
                         }
                 }
@@ -170,6 +185,14 @@ unrolled_value(struct hash_table *map, nir_def *def)
 {
         struct hash_entry *e = _mesa_hash_table_search(map, def);
         return e ? e->data : def;
+}
+
+/* How many turns are left when the counter has this value */
+static nir_def *
+unroll_left(const struct unroll *u, nir_def *counter)
+{
+        nir_def *left = nir_isub(u->b, nir_mov_scalar(u->b, u->end), counter);
+        return u->end_is_last ? nir_iadd_imm(u->b, left, 1) : left;
 }
 
 /* do { turns bodies } while (at least that many are left): value[] of the phis and last[] go in and out */
@@ -201,7 +224,7 @@ unrolled_loop(const struct unroll *u, unsigned turns, nir_def **value, nir_def *
                 for (unsigned i = 0; i < u->phis; i++)
                         value[i] = unrolled_value(map, u->next[i]);
         }
-        nir_def *left = nir_isub(b, nir_mov_scalar(b, u->end), value[u->counter]);
+        nir_def *left = unroll_left(u, value[u->counter]);
         nir_push_if(b, turns == 1 ? nir_ieq_imm(b, left, 0) : nir_ult_imm(b, left, turns));
         nir_jump(b, nir_jump_break);
         nir_pop_if(b, NULL);
@@ -230,7 +253,7 @@ unroll_loop(nir_loop *loop)
         nir_scalar first = nir_get_scalar(value[u.counter], 0);
         first = nir_scalar_chase_movs(first);
         const bool known = nir_scalar_is_const(first) && nir_scalar_is_const(u.end);
-        const uint32_t turns = known ? nir_scalar_as_uint(u.end) - nir_scalar_as_uint(first) : 0;
+        const uint32_t turns = known ? nir_scalar_as_uint(u.end) - nir_scalar_as_uint(first) + u.end_is_last : 0;
         if (known && turns && turns < UNROLL_TURNS)
                 return false;
         if (known && turns && turns % UNROLL_TURNS == 0) {
@@ -240,14 +263,14 @@ unroll_loop(nir_loop *loop)
                 memcpy(start, value, sizeof(start));
                 for (unsigned i = 0; i < u.exits; i++)
                         none[i] = nir_undef(&b, u.last[i]->num_components, u.last[i]->bit_size);
-                nir_push_if(&b, nir_uge_imm(&b, nir_isub(&b, nir_mov_scalar(&b, u.end), start[u.counter]), UNROLL_TURNS));
+                nir_push_if(&b, nir_uge_imm(&b, unroll_left(&u, start[u.counter]), UNROLL_TURNS));
                 unrolled_loop(&u, UNROLL_TURNS, value, last);
                 nir_pop_if(&b, NULL);
                 for (unsigned i = 0; i < u.phis; i++)
                         value[i] = nir_if_phi(&b, value[i], start[i]);
                 for (unsigned i = 0; i < u.exits; i++)
                         none[i] = nir_if_phi(&b, last[i], none[i]);
-                nir_push_if(&b, nir_ine(&b, nir_mov_scalar(&b, u.end), value[u.counter]));
+                nir_push_if(&b, nir_ine_imm(&b, unroll_left(&u, value[u.counter]), 0));
                 unrolled_loop(&u, 1, value, last);
                 nir_pop_if(&b, NULL);
                 for (unsigned i = 0; i < u.exits; i++)

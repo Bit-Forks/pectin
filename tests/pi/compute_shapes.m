@@ -113,6 +113,28 @@ enum { THREADS = 65536, GUARD = 4096 };                   // GUARD: words behind
     for (uint k = 0; k < 8; k++) s = s * 5 + x[k + 7]; \
     for (uint k = 0; k < 40; k++) t = t * 3 + x[g * 4 + k];
 
+// Filters whose loops run from a thread's position - radius to + radius, over the edges of a picture 40 wide
+#define WALK_COLUMN \
+    const int gx = g % 40, gy = g / 40; int i = 0; \
+    for (int y = gy - (int)n; y <= gy + (int)n; y++) s = s * 3 + x[clamp(y, 0, 24) * 40 + gx] * w[i++]; \
+    t = i;
+#define WALK_ROW \
+    const int gx = g % 40, gy = g / 40; int i = 0; \
+    for (int y = gx - (int)n; y <= gx + (int)n; y++) s = s * 3 + x[gy * 40 + clamp(y, 0, 39)] * w[i++]; \
+    for (int y = gx; y < gx + (int)(w[n] & 15); y++) t = t * 5 + x[y];
+#define WALK_BYTES \
+    const int gx = g % 40, gy = g / 40, r = n / 2; \
+    BYTES bytes = (BYTES)x; \
+    if (gx >= r && gx < 40 - r && gy >= r && gy < 25 - r) { \
+        int sum = 0; \
+        for (int y = gy - r; y <= gy + r; y++) for (int i = gx - r; i <= gx + r; i++) sum += bytes[y * 40 + i]; \
+        s = sum / ((2 * r + 1) * (2 * r + 1)); \
+    } else s = bytes[gy * 40 + gx];
+// Without a sign: for the first threads g - n is large, and the loop isn't entered. Then a loop with two exits.
+#define WALK_WRAP \
+    for (uint y = g - n; y <= g + n; y++) s = s * 3 + x[y]; \
+    for (uint y = g; y < g + n; y++) { t = t * 3 + x[y]; if ((t & 7) == from) break; }
+
 #define TEXT2(...) #__VA_ARGS__
 #define TEXT(...) TEXT2(__VA_ARGS__)
 static NSString *const kSource =
@@ -123,6 +145,7 @@ static NSString *const kSource =
      " const int4 i = ints[at]; const uint4 u = uint4(i); const float4 f = floats[at]; uint r = 0, s = 0;\\\n"
      " __VA_ARGS__ out[at] = uint2(r, s); }\n"
      "BODY(comparisons, " TEXT(COMPARISONS) ")\nBODY(loops, " TEXT(LOOPS) ")\nBODY(early_return, " TEXT(EARLY_RETURN) ")\n"
+     "#define BYTES device const uchar *\n"
      "#define WALKS(name, access, ...) kernel void name(device uint *out [[buffer(0)]], constant int *limit [[buffer(1)]],\\\n"
      " access uint *x [[buffer(2)]], device const uint *w [[buffer(3)]], uint g [[thread_position_in_grid]]) {\\\n"
      " const uint n = limit[0], stride = limit[1], from = limit[2]; uint s = 0, t = 0;\\\n"
@@ -130,6 +153,8 @@ static NSString *const kSource =
      "WALKS(walk, device const, " TEXT(WALK) ")\nWALKS(walk_uneven, device const, " TEXT(WALK_UNEVEN) ")\n"
      "WALKS(walk_nested, device const, " TEXT(WALK_NESTED) ")\nWALKS(walk_stores, device, " TEXT(WALK_STORES) ")\n"
      "WALKS(walk_window, device const, " TEXT(WALK_WINDOW) ")\nWALKS(walk_fixed, device const, " TEXT(WALK_FIXED) ")\n"
+     "WALKS(walk_column, device const, " TEXT(WALK_COLUMN) ")\nWALKS(walk_row, device const, " TEXT(WALK_ROW) ")\n"
+     "WALKS(walk_bytes, device const, " TEXT(WALK_BYTES) ")\nWALKS(walk_wrap, device const, " TEXT(WALK_WRAP) ")\n"
      "kernel void swap_pairs(device uint *out [[buffer(0)]], device const uint *in [[buffer(2)]],"
      " uint g [[thread_position_in_grid]]) {"
      " const uint a = in[g * 2], b = in[g * 2 + 1]; out[g * 2] = b; out[g * 2 + 1] = a; }\n"
@@ -241,6 +266,8 @@ static int bodies(void) {
 }
 
 static uint max(uint a, uint b) { return a > b ? a : b; }
+static int clamp(int v, int low, int high) { return v < low ? low : v > high ? high : v; }
+typedef const uint8_t *BYTES;
 
 static void walk_on_cpu(int body, uint *x, const uint *w, const int *limit, uint g, uint *out) {
     const uint n = limit[0], stride = limit[1], from = limit[2];
@@ -251,20 +278,25 @@ static void walk_on_cpu(int body, uint *x, const uint *w, const int *limit, uint
     case 2: { WALK_NESTED break; }
     case 3: { WALK_STORES break; }
     case 4: { WALK_WINDOW break; }
-    default: { WALK_FIXED break; }
+    case 5: { WALK_FIXED break; }
+    case 6: { WALK_COLUMN break; }
+    case 7: { WALK_ROW break; }
+    case 8: { WALK_BYTES break; }
+    default: { WALK_WRAP break; }
     }
     out[0] = s, out[1] = t;
 }
 
 static int walks(void) {
-    static NSString *const kNames[] = {@"walk", @"walk_uneven", @"walk_nested", @"walk_stores", @"walk_window", @"walk_fixed"};
+    static NSString *const kNames[] = {@"walk", @"walk_uneven", @"walk_nested", @"walk_stores", @"walk_window", @"walk_fixed",
+                                      @"walk_column", @"walk_row", @"walk_bytes", @"walk_wrap"};
     enum { COUNT = 1000, VALUES = 40000 };
     id<MTLBuffer> w = [gQueue.device newBufferWithLength:4096 options:0];
     uint *weights = w.contents, *copy = malloc(VALUES * 4);
     for (uint i = 0; i < 1024; i++)
         weights[i] = (i * 40503u) ^ 5;
     int failed = 0;
-    for (int body = 0; body < 6; body++)
+    for (int body = 0; body < 10; body++)
         for (int n = 1; n <= (body == 5 ? 2 : 17); n++)
             for (int v = 0; v < 4; v++)
                 @autoreleasepool {
