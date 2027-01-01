@@ -4723,18 +4723,45 @@ struct cs_box {
  * one whose 16 threads are all past the grid would skip it behind guard_grid(): the others wait until the
  * GPU is reset. So these run without the guard: along each axis the whole groups, then the partial one at
  * its own size. All variants are compiled before the first box runs. Groups of more than 256 threads too,
- * with a barrier or without: coarsen_workgroup() does not leave out the threads past the grid. */
+ * with a barrier or without: coarsen_workgroup() does not leave out the threads past the grid.
+ *
+ * Without a barrier the guard is correct but slow: everything behind it is code that only some of 16
+ * threads may run, so each turn of a loop updates a mask of them, which doubles a small loop. Only the
+ * groups the grid cuts get it, and a dispatch too small to be worth a second variant. */
+#define CS_BOX_THREADS 4096u
 static unsigned
 cs_boxes(struct mfcs_pipeline *p, const struct variant_key *key, const uint32_t wg[3], const uint32_t *grid,
          struct cs_box box[8], char *err, size_t err_size)
 {
    const uint32_t *tpg = key->whole;
-   if (!grid || !(p->has_barrier || key->coarsened) ||
-       !(grid[0] % tpg[0] || grid[1] % tpg[1] || grid[2] % tpg[2])) {
-      box[0] = (struct cs_box){ .groups = { wg[0], wg[1], wg[2] }, .v = get_variant(p, key, err, err_size) };
+   const bool cut = grid && (grid[0] % tpg[0] || grid[1] % tpg[1] || grid[2] % tpg[2]);
+   const bool guard = !(p->has_barrier || key->coarsened);
+   const uint32_t inner[3] = { grid ? grid[0] / tpg[0] : 0, grid ? grid[1] / tpg[1] : 0, grid ? grid[2] / tpg[2] : 0 };
+   if (!cut || (guard && (uint64_t)inner[0] * inner[1] * inner[2] * tpg[0] * tpg[1] * tpg[2] < CS_BOX_THREADS)) {
+      struct variant_key k = *key;
+      k.bounded = cut;
+      box[0] = (struct cs_box){ .groups = { wg[0], wg[1], wg[2] }, .v = get_variant(p, &k, err, err_size) };
       return box[0].v ? 1 : 0;
    }
    unsigned n = 0;
+   if (guard) {
+      struct variant_key k = *key;
+      k.bounded = 0;
+      box[n++] = (struct cs_box){ .groups = { inner[0], inner[1], inner[2] }, .v = get_variant(p, &k, err, err_size) };
+      struct variant *const at_edge = box[0].v ? get_variant(p, key, err, err_size) : NULL;
+      if (!at_edge)
+         return 0;
+      /* the last groups along x, of the others those along y, and of the rest those along z */
+      for (unsigned i = 0; i < 3; i++) {
+         if (!(grid[i] % tpg[i]))
+            continue;
+         struct cs_box b = { .groups = { i > 0 ? inner[0] : wg[0], i > 1 ? inner[1] : wg[1], wg[2] }, .v = at_edge };
+         b.first[i] = inner[i];
+         b.groups[i] = 1;
+         box[n++] = b;
+      }
+      return n;
+   }
    for (unsigned partial = 0; partial < 8; partial++) {   /* bit i: the last group along axis i */
       struct variant_key k = *key;
       struct cs_box *b = &box[n];
@@ -4820,7 +4847,7 @@ wrap_bo(struct mf_bo *bo, uint32_t handle, uint32_t va)
 #define CS_SAFE_US 200000.0f
 #define CS_UNEVEN_THREADS (256u * 1024u)
 static bool
-cs_run_sliced(const struct cs_box *box, struct mf_compute_dispatch *d, uint64_t *us, unsigned *slices)
+cs_run_sliced(const struct cs_box *box, bool first, bool final, struct mf_compute_dispatch *d, uint64_t *us, unsigned *slices)
 {
    struct variant *v = box->v;
    const uint32_t nx = box->groups[0], ny = box->groups[1], nz = box->groups[2];
@@ -4867,8 +4894,8 @@ cs_run_sliced(const struct cs_box *box, struct mf_compute_dispatch *d, uint64_t 
             d->wg_z = 65535;
       }
       const uint64_t n = (uint64_t)d->wg_x * d->wg_y * d->wg_z;
-      d->not_first = done != 0;
-      d->not_last = done + n < all;
+      d->not_first = !first || done != 0;
+      d->not_last = !final || done + n < all;
       ++*slices;
       if (!mf_compute_run(&g_dev, d)) {
          v->us_per_wg = v->us_per_wg > 0 ? v->us_per_wg * 8 : CS_SLICE_US;
@@ -5265,9 +5292,12 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    unsigned slices = 0;
    if (ok) {
       const uint64_t t0 = mf_perf_now_ns();
+      /* Boxes with groups of one size use the same buffers and share one cache sync. At another size the
+       * compiler may have dropped a buffer, so the others can't sync it. */
+      const bool same = !(p->has_barrier || key.coarsened);
       for (unsigned i = 0; i < nboxes && ok; i++) {
          v = box[i].v;
-         ok = cs_run_sliced(&box[i], &d, &job_us, &slices);
+         ok = cs_run_sliced(&box[i], !same || i == 0, !same || i + 1 == nboxes, &d, &job_us, &slices);
       }
       if (!ok) {
          snprintf(err, err_size, "%s: CSD submit failed (kr 0x%x) in slice %u, %ux%ux%u x local %ux%ux%u, %.0f us per group",
