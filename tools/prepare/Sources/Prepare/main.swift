@@ -190,6 +190,7 @@ func run(_ args: [String]) throws {
     guard FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/brew") else {
         throw SetupError("Install Homebrew from https://brew.sh and run this command again.")
     }
+    if action == "prepare" { try Preparation.requireCloning(in: file(".")) }
     let runtime = options["--runtime"].map(file)
     func installTools() throws {
         let tools = Requirements.missing(prebuilt: runtime != nil, intelApps: intelApps)
